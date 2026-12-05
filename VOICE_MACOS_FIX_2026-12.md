@@ -141,3 +141,27 @@ curl -s http://192.168.0.219/api/status   # 看 uac_alt / uac_tx_ok
 - 上述固件修改尚未在真机上编译、OTA、实测（本机首次拉取 PlatformIO 工具链受限）。
 - 遥控器是否支持 host-driven `MIC_OPEN` 未知；若不支持，切换模式只能在按住期间有声音。
 - 若 `alt` 仍抖动，可能需要把等时端点改成 `bInterval=1` + `wMaxPacketSize=32`（会与 `USB_UAC_BUG_POSTMORTEM.md` 里 DWC2 1ms 边界结论冲突，需要重新权衡）。
+
+---
+
+## 9. 构建环境（2026-12-05 补齐）
+
+原仓库 `platformio.ini` 写的是裸 `platform = espressif32`，会拉到最新平台（9.x / Arduino core 4.x / ESP-IDF 5.x），而这份代码是按 core 2.x 写的，结果是编不过。已做如下固定与兼容：
+
+1. **锁定平台**：`platform = espressif32@^6.9.0`（实际解析到 6.13.0 → framework-arduinoespressif32 3.20017 / core 2.0.17 / ESP-IDF 4.4）。
+   - 原因：NimBLE-Arduino 1.4.3 在 core 4.x 上编不过 —— `ble_hs_periodic_sync.c: 'struct ble_npl_event' has no member named 'event'`；要留在 core 4.x 就得把整个 BLE 层改成 NimBLE-Arduino 2.x 的 API（数百行）。
+   - 也因此：`-include esp_timer.h` 只在 core 4.x 有用，core 2.x 下无副作用。
+
+2. **新增 `include/idf_compat.h`**：用 `ESP_IDF_VERSION_MAJOR` 把两处 IDF 5.x 专属写法包成宏，使代码在新旧 core 上都能编：
+   - `USB_EDPT_XFER(rhport, ep, buf, len)`：IDF 5.x 的 `usbd_edpt_xfer()` 多一个 `bool retry` 参数；
+   - `NVS_ITER_BEGIN/VALID/NEXT/END(it)`：IDF 4.4 的 `nvs_entry_find()` 直接返回迭代器、`nvs_entry_next()` 按值传入；IDF 5.x 两者都改成出参。
+
+3. **OTA 只能用 HTTP 接口**：设备上没有 ArduinoOTA 服务，`pio run -t upload --upload-port <ip>` 会 `[ERROR]: No response from the ESP`。正确做法：
+
+```bash
+pio run -e esp32s3_n16r8
+curl -F 'firmware=@.pio/build/esp32s3_n16r8/firmware.bin;filename=firmware.bin' http://192.168.0.219/api/ota/upload
+```
+
+   升级后设备自动重启（约 20~40 秒），`/api/status` 里 `version` 变为构建时的 git short hash。
+

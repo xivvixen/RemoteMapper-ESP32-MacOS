@@ -6,6 +6,7 @@
 #include "keymap/key_config_storage.h"
 #include "keymap/key_state_machine.h"
 #include "log/app_log.h"
+#include "idf_compat.h"
 
 extern key_mapper_engine_t g_key_engine;
 
@@ -43,8 +44,8 @@ static String blob_to_hex_str(const uint8_t* buf, size_t len) {
 
 String nvs_manager_dump_json(void) {
     JsonDocument doc;
-    nvs_iterator_t it = nvs_entry_find("nvs", NULL, NVS_TYPE_ANY);
-    while (it != NULL) {
+    NVS_ITER_BEGIN(it);
+    while (NVS_ITER_VALID(it)) {
         nvs_entry_info_t info;
         nvs_entry_info(it, &info);
         nvs_handle_t handle;
@@ -104,8 +105,9 @@ String nvs_manager_dump_json(void) {
             }
             nvs_close(handle);
         }
-        it = nvs_entry_next(it);
+        NVS_ITER_NEXT(it);
     }
+    NVS_ITER_END(it);
     Preferences prefs;
     if (prefs.begin("wifi_conf", true)) {
         if (doc["wifi_conf"].isNull()) doc["wifi_conf"].to<JsonObject>();

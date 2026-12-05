@@ -6,6 +6,7 @@
 #include "tusb.h"
 #include "device/usbd_pvt.h"
 #include "soc/usb_struct.h"
+#include "idf_compat.h"
 
 #define UAC_DESC_TOTAL_LEN  108
 
@@ -68,7 +69,7 @@ static void uac_rearm_iso_endpoint(uint8_t rhport, bool flip_frame_parity) {
         }
     }
 
-    if (flip_frame_parity && s_uac_ep_in > 0 && s_uac_ep_in < USB_IN_EP_NUM) {
+    if (flip_frame_parity && s_uac_ep_in > 0 && s_uac_ep_in < 7U) {
         // Non-blocking parity flip (SEVNFRM bit 28 / SODDFRM bit 29) if ISO IN missed phase.
         // Never call usbd_edpt_stall() here: dcd_edpt_stall() busy-waits on INEPNAKEFF/EPDISBLD
         // and can deadlock the usbd task & freeze Windows audio URBs across PC reboot.
@@ -79,7 +80,7 @@ static void uac_rearm_iso_endpoint(uint8_t rhport, bool flip_frame_parity) {
 
     if (!usbd_edpt_busy(rhport, ep_addr)) {
         memset(s_tx_buf, 0, 64);
-        if (!usbd_edpt_xfer(rhport, ep_addr, (uint8_t*)s_tx_buf, 64)) {
+        if (!USB_EDPT_XFER(rhport, ep_addr, s_tx_buf, 64)) {
             app_log("UAC", "Warning: initial usbd_edpt_xfer(0x%02X) failed", ep_addr);
         }
     }
@@ -306,7 +307,7 @@ static bool uac_driver_xfer_cb(uint8_t rhport, uint8_t ep_addr,
             } else if (!s_mic_mute) {
                 audio_pipeline_read_for_usb(&g_audio_pipeline, s_tx_buf, 32);
             }
-            if (!usbd_edpt_xfer(rhport, ep_addr, (uint8_t*)s_tx_buf, 64)) {
+            if (!USB_EDPT_XFER(rhport, ep_addr, s_tx_buf, 64)) {
                 s_tx_fail++;
                 static uint32_t s_last_fail_log_ms = 0;
                 uint32_t now = millis();
