@@ -10,7 +10,10 @@ extern "C" {
 // ==========================================
 // 1. Audio & DSP Parameters
 // ==========================================
-#define AUDIO_SAMPLE_RATE         16000     // 16kHz sample rate
+// The remote's ATVV stream is 16 kHz: one 120-byte IMA-ADPCM frame (240
+// samples) every ~15.4 ms.  The USB endpoint must therefore carry 32 samples
+// per 1 ms frame (64-byte packets at the controller's real 500 transfers/s).
+#define AUDIO_SAMPLE_RATE         16000     // 16kHz sample rate (matches the remote)
 #define AUDIO_BITS_PER_SAMPLE     16        // 16-bit PCM
 #define AUDIO_CHANNELS            1         // Mono
 #define AUDIO_DEFAULT_FRAME_BYTES 120       // Default 120 bytes ADPCM per BLE frame

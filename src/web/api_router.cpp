@@ -68,6 +68,10 @@ ApiResponse api_dispatch(const String& method, const String& uri, const String& 
         doc["battery_pct"] = ble_remote_get_battery_pct();
         doc["frames_decoded"] = g_audio_pipeline.total_frames_decoded;
         doc["samples_pushed"] = g_audio_pipeline.total_samples_pushed;
+        doc["aud_peak_last"] = g_audio_pipeline.dbg_peak_last;
+        doc["aud_peak_max"] = g_audio_pipeline.dbg_peak_max;
+        doc["aud_nz"] = g_audio_pipeline.dbg_frames_nonzero;
+        doc["aud_ring_drop"] = g_audio_pipeline.dbg_ring_drop;
         doc["uac_streaming"] = uac_microphone_is_streaming() ? 1 : 0;
         doc["uac_alt"] = uac_microphone_get_alt();
         doc["uac_ep_in"] = (int)uac_microphone_get_ep_in();
@@ -82,6 +86,11 @@ ApiResponse api_dispatch(const String& method, const String& uri, const String& 
         doc["uac_test_tone"] = uac_microphone_test_tone_active() ? 1 : 0;
         doc["voice_toggle_active"] = usb_hid_voice_toggle_active() ? 1 : 0;
         doc["voice_mic_open"] = ble_remote_mic_is_open() ? 1 : 0;
+        doc["atvv_frames"] = ble_remote_audio_frames();
+        doc["atvv_bytes"] = ble_remote_audio_bytes();
+        doc["atvv_gap_avg_us"] = ble_remote_audio_gap_avg_us();
+        doc["atvv_gap_min_us"] = ble_remote_audio_gap_min_us();
+        doc["atvv_gap_max_us"] = ble_remote_audio_gap_max_us();
         doc["free_heap"] = ESP.getFreeHeap();
         doc["free_psram"] = ESP.getFreePsram();
         doc["ap_ip"] = wifi_manager_get_ap_ip();

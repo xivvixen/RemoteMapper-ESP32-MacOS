@@ -46,6 +46,26 @@ size_t audio_pipeline_feed_adpcm(audio_pipeline_t *pipeline, const uint8_t *adpc
     size_t samples_decoded = adpcm_decode_frame(&pipeline->adpcm, adpcm_bytes, len, pipeline->temp_pcm);
     if (samples_decoded == 0) return 0;
 
+    // Diagnostic: peak of the raw decode, plus the head of the very first frame.
+    uint32_t peak = 0;
+    for (size_t i = 0; i < samples_decoded; i++) {
+        int32_t v = pipeline->temp_pcm[i];
+        if (v < 0) v = -v;
+        if ((uint32_t)v > peak) peak = (uint32_t)v;
+    }
+    pipeline->dbg_peak_last = peak;
+    if (peak > pipeline->dbg_peak_max) pipeline->dbg_peak_max = peak;
+    if (peak > 100) pipeline->dbg_frames_nonzero++;
+    {
+        static bool s_first = true;
+        if (s_first) {
+            s_first = false;
+            app_log("AUDIO_DBG", "First ADPCM frame len=%u head=%02X %02X %02X %02X %02X %02X peak=%u",
+                    (unsigned)len, adpcm_bytes[0], adpcm_bytes[1], adpcm_bytes[2],
+                    adpcm_bytes[3], adpcm_bytes[4], adpcm_bytes[5], (unsigned)peak);
+        }
+    }
+
     // 1. Declip (single-sample spike eliminator, threshold 1000)
     audio_filter_declip(&pipeline->filter, pipeline->temp_pcm, samples_decoded, DECLIP_THRESHOLD);
 
@@ -86,6 +106,7 @@ size_t audio_pipeline_feed_adpcm(audio_pipeline_t *pipeline, const uint8_t *adpc
 
     pipeline->total_frames_decoded++;
     pipeline->total_samples_pushed += written;
+    if (written < samples_decoded) pipeline->dbg_ring_drop += (uint32_t)(samples_decoded - written);
 
     // Check if prefill threshold reached
     if (pipeline->buffering) {

@@ -105,10 +105,56 @@ static void on_battery_notify(NimBLERemoteCharacteristic* pChar, uint8_t* pData,
     }
 }
 
+// ATVV audio notification statistics: the inter-frame gap tells us the remote's
+// real frame rate (15 ms -> 16 kHz @ 120 B, 30 ms -> 8 kHz) and the loss ratio.
+static volatile uint32_t s_audio_frames      = 0;
+static volatile uint32_t s_audio_bytes       = 0;
+static volatile uint32_t s_audio_gap_sum_us  = 0;
+static volatile uint32_t s_audio_gap_min_us  = 0xFFFFFFFFUL;
+static volatile uint32_t s_audio_gap_max_us  = 0;
+static volatile uint32_t s_audio_last_us     = 0;
+static volatile uint16_t s_audio_last_len    = 0;
+static volatile bool     s_audio_len_logged  = false;
+
+uint32_t ble_remote_audio_frames(void)     { return s_audio_frames; }
+uint32_t ble_remote_audio_bytes(void)      { return s_audio_bytes; }
+uint32_t ble_remote_audio_gap_min_us(void) { return s_audio_gap_min_us == 0xFFFFFFFFUL ? 0 : s_audio_gap_min_us; }
+uint32_t ble_remote_audio_gap_max_us(void) { return s_audio_gap_max_us; }
+uint32_t ble_remote_audio_gap_avg_us(void) {
+    uint32_t n = s_audio_frames > 1 ? (s_audio_frames - 1) : 0;
+    return n ? (s_audio_gap_sum_us / n) : 0;
+}
+void ble_remote_audio_stats_reset(void) {
+    s_audio_frames     = 0;
+    s_audio_bytes      = 0;
+    s_audio_gap_sum_us = 0;
+    s_audio_gap_min_us = 0xFFFFFFFFUL;
+    s_audio_gap_max_us = 0;
+    s_audio_last_us    = 0;
+}
+
 // Audio Notification Callback (ATVV Char 0x03)
 static void on_audio_notify(NimBLERemoteCharacteristic* pChar, uint8_t* pData, size_t length, bool isNotify) {
     if (length == 0) return;
     s_last_audio_ms = millis();
+
+    uint32_t now_us = micros();
+    if (s_audio_last_us != 0) {
+        uint32_t d = now_us - s_audio_last_us;
+        s_audio_gap_sum_us += d;
+        if (d < s_audio_gap_min_us) s_audio_gap_min_us = d;
+        if (d > s_audio_gap_max_us) s_audio_gap_max_us = d;
+    }
+    s_audio_last_us = now_us;
+    s_audio_frames++;
+    s_audio_bytes += length;
+    s_audio_last_len = (uint16_t)length;
+
+    if (!s_audio_len_logged) {
+        s_audio_len_logged = true;
+        app_log("ATVV", "Audio notify payload = %u bytes (expected %u)", (unsigned)length, (unsigned)AUDIO_DEFAULT_FRAME_BYTES);
+    }
+
     audio_pipeline_feed_adpcm(&g_audio_pipeline, pData, length);
 }
 

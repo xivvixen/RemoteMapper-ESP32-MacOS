@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define AUDIO_JITTER_PREFILL_SAMPLES  1600  // 100ms prefill cushion to absorb BLE jitter
+#define AUDIO_JITTER_PREFILL_SAMPLES  1600  // 100ms prefill cushion to absorb BLE jitter (@16kHz)
 
 typedef struct {
     adpcm_state_t        adpcm;
@@ -30,6 +30,14 @@ typedef struct {
     uint32_t             underrun_count;
     uint32_t             lead_mute_remaining;
     uint32_t             fade_in_remaining;
+    // Diagnostics surfaced through /api/status.  dbg_peak_last is the peak of
+    // the most recently decoded ADPCM frame *before* any filtering, so a zero
+    // value proves the decoded audio itself is silent (and not a mute/AGC bug),
+    // dbg_ring_drop counts decoded samples the ring buffer had to throw away.
+    uint32_t             dbg_peak_last;
+    uint32_t             dbg_peak_max;
+    uint32_t             dbg_frames_nonzero;
+    uint32_t             dbg_ring_drop;
 } audio_pipeline_t;
 
 /**

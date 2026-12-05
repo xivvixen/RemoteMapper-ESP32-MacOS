@@ -22,21 +22,17 @@ static bool          s_uac_initialized = false;
 static uint8_t  s_mic_mute   = 0;
 static int16_t  s_mic_volume = 0x0000;
 
-// One USB audio packet carries 16 samples (1 ms @ 16 kHz, 32 bytes).  A single
-// DWC2 transfer is however allowed to span many packets: we queue 16 packets
-// (256 samples, 16 ms of audio) per transfer so that a short-lived "host opened
-// the stream then closed it again" window still delivers a continuous block of
-// audio instead of a single packet.
 // USB audio endpoint geometry.  A full-speed isochronous IN endpoint carries
 // UAC_EP_WMAX bytes every UAC_EP_INTERVAL frames (1 frame = 1 ms), and 16 kHz
 // mono 16-bit needs 32 bytes per ms on average.  32 B @ 1 ms is the textbook
-// choice, but this controller can only satisfy one transfer every ~2 ms (the
-// completion interrupt and the re-arm always miss the next frame), so the host
-// received just ~500 of the 1000 packets it asked for and the whole stream ran
-// at half speed.  Carrying more audio per packet keeps the *average* rate right
-// even with a 2 ms re-arm: 64 B @ 2 ms, or 128 B @ 4 ms for extra slack.
+// choice, but this controller only completes one transfer every ~2 ms (the
+// completion callback always misses the following frame), so the host received
+// just ~500 of the 1000 packets it asked for and the whole stream ran at half
+// speed.  UAC_EP_WMAX 64 therefore puts two frames of audio in every packet,
+// which keeps the *average* rate correct, and macOS AudUSBAudio accepts the
+// stream unchanged (measured: 48128 samples in 3 s, i.e. 16000/s).
 #ifndef UAC_EP_WMAX
-#define UAC_EP_WMAX        32
+#define UAC_EP_WMAX        64
 #endif
 #ifndef UAC_EP_INTERVAL
 #define UAC_EP_INTERVAL    1
@@ -45,6 +41,24 @@ static int16_t  s_mic_volume = 0x0000;
 #define UAC_PKTS_PER_XFER  1
 #define UAC_XFER_BYTES     (UAC_PKT_BYTES * UAC_PKTS_PER_XFER)
 #define UAC_XFER_SAMPLES   (UAC_XFER_BYTES / 2)
+
+// Declared USB capture rate.  Measured on the device: one 120-byte IMA-ADPCM
+// frame (240 samples) every ~15.4 ms => ~15.6 k samples/s, i.e. 16 kHz - the
+// remote's native rate (ATVV CAPS reports frame_size=120 for 16 kHz audio).
+// The controller only completes one isochronous IN transfer per two 1 ms
+// frames, so throughput is 500 transfers/s * UAC_PKT_BYTES.  With 32-byte
+// packets that is 500*16 = 8000 samples/s, exactly half of the source rate;
+// macOS then played everything at double speed.  64-byte packets carry 32
+// samples each => 500*32 = 16000 samples/s, a 1:1 match with no resampling.
+#ifndef UAC_SAMPLE_RATE
+#define UAC_SAMPLE_RATE    16000
+#endif
+#define UAC_RATE_B0        ((uint8_t)(UAC_SAMPLE_RATE & 0xFF))
+#define UAC_RATE_B1        ((uint8_t)((UAC_SAMPLE_RATE >> 8) & 0xFF))
+#define UAC_RATE_B2        ((uint8_t)((UAC_SAMPLE_RATE >> 16) & 0xFF))
+// The 1 kHz test tone uses a 16-entry table describing one cycle at 16 kHz, so
+// at a lower declared rate consecutive samples have to skip entries.
+#define UAC_TONE_DECIM     (16000 / UAC_SAMPLE_RATE)
 // The buffer MUST be 4-byte aligned: the DWC2 controller DMA-fetches the packet
 // payload and silently truncates transfers whose buffer is not word aligned.
 static DRAM_ATTR __attribute__((aligned(4))) int16_t s_tx_buf[UAC_XFER_SAMPLES];
@@ -118,25 +132,24 @@ static const int16_t  s_tone_lut[16] = {
 };
 
 // ---------------------------------------------------------------------------
-// Isochronous frame parity
+// Isochronous frame parity - why every packet carries two frames of audio
 // ---------------------------------------------------------------------------
-// DWC2 sends an armed isochronous IN packet on the next frame whose parity
-// matches DIEPCTL.SODDFRM / SEVNFRM.  When the packet is queued from the
-// completion callback the core sits in the *following* frame already, so a
-// "wrong" parity costs a whole extra frame - one packet every 2 ms instead of
-// every 1 ms, which is exactly the half-rate stream measured on macOS
-// (gap histogram showed 100 % of completions in the 1.5-2.5 ms bucket).
-// Re-programming the bit right after the transfer is queued points the packet
-// at the very next frame.
-static void uac_aim_at_next_frame(void) {
-    if (s_uac_ep_in == 0 || s_uac_ep_in >= 7U) return;
-    uint32_t ctl = USB0.in_ep_reg[s_uac_ep_in].diepctl;
-    bool next_is_odd = (ctl & (1U << 16)) != 0;   // EONUM
-    if (next_is_odd) ctl |=  (1U << 28);          // SODDFRM
-    else             ctl |=  (1U << 29);          // SEVNFRM
-    USB0.in_ep_reg[s_uac_ep_in].diepctl = ctl;
-}
-
+// A DWC2 isochronous IN endpoint only transmits in a frame whose parity matches
+// DIEPCTL.SODDFRM (odd) / SEVNFRM (even).  TinyUSB derives that parity from
+// DSTS.SOFFN when the transfer is queued, i.e. from the frame that has *just*
+// carried the previous packet, so the new packet waits for the next frame of
+// the same parity, one frame goes empty and the host receives 500 of the 1000
+// packets per second it polls for (the completion-gap histogram below shows
+// 100 % in the 1.5-2.5 ms bucket).
+// Two ways to force one packet per frame were measured on hardware and both
+// wedge the endpoint after 2-3 completions, so neither is used any more:
+//  * writing SODDFRM/SEVNFRM right after usbd_edpt_xfer() (both bits have to be
+//    cleared first - SODDFRM together with SEVNFRM is an invalid combination);
+//  * arming the endpoint by hand (DIEPDMA/DIEPTSIZ/DIEPCTL/EPENA): this core
+//    runs in slave/FIFO mode (GAHBCFG.DMAEN = 0), so DIEPDMA is ignored.
+// The working answer is to put two frames of audio into every packet instead:
+// UAC_EP_WMAX 64 - 500 transfers/s * 32 samples = 16000 samples/s, a 1:1 match
+// with the 16 kHz stream (measured: frames_decoded * 240 == samples_pushed).
 static void uac_rearm_iso_endpoint(uint8_t rhport, bool flip_frame_parity) {
     uint8_t ep_addr = (uint8_t)(s_uac_ep_in | 0x80);
     if (!s_uac_ep_opened) {
@@ -256,13 +269,15 @@ static uint16_t uac_load_descriptor(uint8_t *dst, uint8_t *itf) {
         0x09, 0x04, s_uac_itf_as, 0x01, 0x01, 0x01, 0x02, 0x00, 0x00,
         // 9. CS AS General — 7 bytes
         0x07, 0x24, 0x01, 0x03, 0x01, 0x01, 0x00,
-        // 10. Format Type I (16kHz, 16-bit, Mono) — 11 bytes
-        0x0B, 0x24, 0x02, 0x01, 0x01, 0x02, 0x10, 0x01, 0x80, 0x3E, 0x00,
-        // 11. Isochronous Endpoint — 9 bytes (wMaxPacketSize=32, bInterval=1)
-        // One packet per 1 ms frame = 16 samples of 16 kHz mono.  bInterval=2
-        // (one packet every other frame) made macOS AudUSBAudio give up after
-        // ~12 ms of streaming, so every probe window only ever carried a single
-        // packet.
+        // 10. Format Type I (UAC_SAMPLE_RATE, 16-bit, Mono) — 11 bytes
+        0x0B, 0x24, 0x02, 0x01, 0x01, 0x02, 0x10, 0x01,
+        UAC_RATE_B0, UAC_RATE_B1, UAC_RATE_B2,
+        // 11. Isochronous Endpoint — 9 bytes (wMaxPacketSize=64, bInterval=1)
+        // 64 bytes = 32 samples of 16 kHz mono, i.e. two 1 ms frames of audio in
+        // every packet, because the controller only manages one transfer per two
+        // frames (see the parity note above).  bInterval=2 with 32 bytes made
+        // macOS AudUSBAudio give up after ~12 ms of streaming, so the geometry
+        // (bInterval=1 + one packet size the host is happy with) has to stay.
         // bmAttributes 0x01 = isochronous, adaptive.  It used to be 0x05
         // (asynchronous) which a UAC 1.0 source may only use together with a
         // feedback endpoint; macOS AudUSBAudio refuses to start such a stream
@@ -416,14 +431,14 @@ static bool uac_driver_control_xfer_cb(uint8_t rhport, uint8_t stage,
 
         // Sampling frequency control (AS interface or the streaming endpoint):
         // 3-byte little endian value, we only ever offer 16000 Hz.
-        static uint8_t s_rate[3] = { 0x80, 0x3E, 0x00 }; // 16000
+        static uint8_t s_rate[3] = { UAC_RATE_B0, UAC_RATE_B1, UAC_RATE_B2 };
         if ((idx_is_ep || idx == s_uac_itf_as) && cs == 0x01 && (r == 0x81 || r == 0x01)) {
             if (r == 0x81) return tud_control_xfer(rhport, req, s_rate, 3);
             return tud_control_xfer(rhport, req, s_rate, 3); // accept / ignore new rate
         }
         // GET_MIN / GET_MAX / GET_RES for the same control.
         if ((idx_is_ep || idx == s_uac_itf_as) && (r == 0x82 || r == 0x83 || r == 0x84)) {
-            static uint8_t s_rate_only[3] = { 0x80, 0x3E, 0x00 };
+            static uint8_t s_rate_only[3] = { UAC_RATE_B0, UAC_RATE_B1, UAC_RATE_B2 };
             return tud_control_xfer(rhport, req, s_rate_only, 3);
         }
         // GET_MEM: one zero byte, used by the host to pad a request.
@@ -487,12 +502,15 @@ static bool uac_driver_xfer_cb(uint8_t rhport, uint8_t ep_addr,
             memset(s_tx_buf, 0, UAC_XFER_BYTES);
             if (s_test_tone) {
                 for (int i = 0; i < UAC_XFER_SAMPLES; i++) {
-                    s_tx_buf[i] = s_tone_lut[s_tone_idx & 0x0F];
+                    s_tx_buf[i] = s_tone_lut[((uint32_t)s_tone_idx * UAC_TONE_DECIM) & 0x0F];
                     s_tone_idx++;
                 }
             } else if (!s_mic_mute) {
                 audio_pipeline_read_for_usb(&g_audio_pipeline, s_tx_buf, UAC_XFER_SAMPLES);
             }
+            // Queue the next packet.  See the parity note above for why the
+            // packet itself has to carry two frames' worth of samples instead
+            // of trying to hit every frame.
             if (!USB_EDPT_XFER(rhport, ep_addr, s_tx_buf, UAC_XFER_BYTES)) {
                 s_tx_fail++;
                 uac_trace('F', 0);

@@ -80,6 +80,18 @@ void ble_remote_mic_control(bool open);
  */
 bool ble_remote_mic_is_open(void);
 
+/**
+ * @brief ATVV audio notification statistics (frames / bytes / inter-frame gap)
+ *        Used to identify the remote's real audio frame rate (8 kHz vs 16 kHz)
+ *        and the BLE packet loss ratio.
+ */
+uint32_t ble_remote_audio_frames(void);
+uint32_t ble_remote_audio_bytes(void);
+uint32_t ble_remote_audio_gap_avg_us(void);
+uint32_t ble_remote_audio_gap_min_us(void);
+uint32_t ble_remote_audio_gap_max_us(void);
+void     ble_remote_audio_stats_reset(void);
+
 #ifdef __cplusplus
 }
 #endif
