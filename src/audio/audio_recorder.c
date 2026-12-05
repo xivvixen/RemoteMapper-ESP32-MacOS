@@ -14,6 +14,10 @@ static int16_t *s_snap = NULL;      // linear copy handed to the HTTP handler
 static size_t   s_written = 0;      // monotonic sample counter
 static size_t   s_snap_samples = 0;
 static volatile bool s_ready = false;
+// The HTTP task copies the ring while the USB callback keeps writing to it; a
+// short busy flag keeps the WAV contiguous (a few dropped samples during the
+// copy are inaudible, a torn buffer is not).
+static volatile bool s_copying = false;
 
 bool audio_recorder_init(void) {
     if (s_ring && s_snap) return true;
@@ -36,7 +40,7 @@ bool audio_recorder_init(void) {
 }
 
 void audio_recorder_push(const int16_t *samples, size_t count) {
-    if (!s_ready || !samples || !count) return;
+    if (!s_ready || s_copying || !samples || !count) return;
     size_t pos = s_written % REC_CAPACITY;
     size_t first = REC_CAPACITY - pos;
     if (first > count) first = count;
@@ -56,14 +60,16 @@ void audio_recorder_clear(void) {
 
 size_t audio_recorder_snapshot(void) {
     if (!s_ready) return 0;
+    s_copying = true;
     size_t avail = s_written < REC_CAPACITY ? s_written : REC_CAPACITY;
-    if (!avail) { s_snap_samples = 0; return 0; }
+    if (!avail) { s_snap_samples = 0; s_copying = false; return 0; }
     size_t start = s_written % REC_CAPACITY;   // oldest sample once wrapped
     size_t first = REC_CAPACITY - start;
     if (first > avail) first = avail;
     memcpy(s_snap, &s_ring[start], first * sizeof(int16_t));
     if (avail > first) memcpy(&s_snap[first], &s_ring[0], (avail - first) * sizeof(int16_t));
     s_snap_samples = avail;
+    s_copying = false;
     return avail;
 }
 
