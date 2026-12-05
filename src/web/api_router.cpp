@@ -6,6 +6,8 @@
 #include "usb/uac_microphone.h"
 #include "usb/usb_composite.h"
 #include "audio/audio_pipeline.h"
+#include "audio/audio_eq_settings.h"
+#include "audio/audio_recorder.h"
 #include "keymap/key_state_machine.h"
 #include "keymap/key_config_storage.h"
 #include "nvs/nvs_manager.h"
@@ -21,6 +23,20 @@
 #endif
 
 extern key_mapper_engine_t g_key_engine;
+
+// |H(e^jw)| of one RBJ biquad section, in linear magnitude.
+static double api_biquad_mag(const audio_biquad_t *bq, double w) {
+    if (!bq) return 1.0;
+    const double c1 = cos(w), s1 = sin(w);
+    const double c2 = cos(2.0 * w), s2 = sin(2.0 * w);
+    const double nr = bq->b0 + bq->b1 * c1 + bq->b2 * c2;
+    const double ni = -(bq->b1 * s1 + bq->b2 * s2);
+    const double dr = 1.0 + bq->a1 * c1 + bq->a2 * c2;
+    const double di = -(bq->a1 * s1 + bq->a2 * s2);
+    const double den = sqrt(dr * dr + di * di);
+    if (den < 1e-12) return 0.0;
+    return sqrt(nr * nr + ni * ni) / den;
+}
 
 static String get_query_param(const String& query, const String& key) {
     if (query.length() == 0) return "";
@@ -91,6 +107,7 @@ ApiResponse api_dispatch(const String& method, const String& uri, const String& 
         doc["atvv_gap_avg_us"] = ble_remote_audio_gap_avg_us();
         doc["atvv_gap_min_us"] = ble_remote_audio_gap_min_us();
         doc["atvv_gap_max_us"] = ble_remote_audio_gap_max_us();
+        doc["aud_eq"] = audio_filter_voice_eq_enabled() ? 1 : 0;
         doc["free_heap"] = ESP.getFreeHeap();
         doc["free_psram"] = ESP.getFreePsram();
         doc["ap_ip"] = wifi_manager_get_ap_ip();
@@ -130,6 +147,104 @@ ApiResponse api_dispatch(const String& method, const String& uri, const String& 
         JsonDocument doc;
         doc["test_tone"] = on ? 1 : 0;
         doc["uac_streaming"] = uac_microphone_is_streaming() ? 1 : 0;
+        String out;
+        serializeJson(doc, out);
+        return make_json(200, out);
+    }
+
+    // Diagnostics: toggle the voice-emphasis EQ (GET /api/test/eq?on=1|0) so the
+    // same sentence can be captured with and without it.
+    if (path == "/api/test/eq" && is_get) {
+        bool on = (query.indexOf("on=0") < 0);
+        audio_filter_voice_eq_set_enabled(on);
+        JsonDocument doc;
+        doc["aud_eq"] = on ? 1 : 0;
+        String out;
+        serializeJson(doc, out);
+        return make_json(200, out);
+    }
+
+    // -----------------------------------------------------------------------
+    // Voice emphasis EQ (GET /api/audio/eq)
+    //   (no args)                       -> report the curve applied right now
+    //   en=0|1&hp=120&sh=2000&gn=9&sl=0.9[&save=1] -> apply live, maybe persist
+    //   reset=1                         -> restore the factory curve
+    // The response carries the *measured* magnitude response of the two
+    // biquads currently in the pipeline (curve_hz / curve_db), so the Web UI can
+    // plot what the device really does instead of re-deriving the RBJ maths.
+    // -----------------------------------------------------------------------
+    if (path == "/api/audio/eq" && is_get) {
+        audio_eq_config_t cfg;
+        audio_eq_settings_get(&cfg);
+
+        bool changed = false;
+        if (get_query_param(query, "reset") == "1") {
+            audio_filter_eq_defaults(&cfg);
+            changed = true;
+        } else {
+            String v;
+            if ((v = get_query_param(query, "en")).length()) { cfg.enabled = (v == "1"); changed = true; }
+            if ((v = get_query_param(query, "hp")).length())  { cfg.hp_hz = v.toFloat();   changed = true; }
+            if ((v = get_query_param(query, "sh")).length())  { cfg.shelf_hz = v.toFloat(); changed = true; }
+            if ((v = get_query_param(query, "gn")).length())  { cfg.gain_db = v.toFloat();  changed = true; }
+            if ((v = get_query_param(query, "sl")).length())  { cfg.slope = v.toFloat();    changed = true; }
+        }
+
+        bool saved = false;
+        if (changed) {
+            bool persist = (get_query_param(query, "save") == "1");
+            saved = audio_eq_settings_apply(&cfg, persist);
+            audio_eq_settings_get(&cfg);   // read back the clamped values
+            app_log("WEB", "Voice EQ set: %s HP %.0f Hz shelf %.0f Hz %+.1f dB S=%.2f%s",
+                    cfg.enabled ? "on" : "off", cfg.hp_hz, cfg.shelf_hz, cfg.gain_db, cfg.slope,
+                    saved ? " (saved)" : "");
+        }
+
+        JsonDocument doc;
+        doc["enabled"]    = cfg.enabled ? 1 : 0;
+        doc["hp_hz"]      = cfg.hp_hz;
+        doc["shelf_hz"]   = cfg.shelf_hz;
+        doc["gain_db"]    = cfg.gain_db;
+        doc["slope"]      = cfg.slope;
+        doc["sample_rate"] = (int)AUDIO_SAMPLE_RATE;
+        doc["saved"]      = saved ? 1 : 0;
+        doc["streaming"]  = uac_microphone_is_streaming() ? 1 : 0;
+
+        // Magnitude response of the two cascaded sections, 48 log-spaced points.
+        const audio_filter_state_t &flt = g_audio_pipeline.filter;
+        JsonArray hz = doc["curve_hz"].to<JsonArray>();
+        JsonArray db = doc["curve_db"].to<JsonArray>();
+        const int points = 48;
+        for (int i = 0; i < points; i++) {
+            double hz_f = 50.0 * pow(8000.0 / 50.0, (double)i / (double)(points - 1));
+            double w = 2.0 * 3.14159265358979 * hz_f / (double)AUDIO_SAMPLE_RATE;
+            double mag = api_biquad_mag(&flt.eq_hp, w) * api_biquad_mag(&flt.eq_shelf, w);
+            hz.add((int)(hz_f + 0.5));
+            db.add(mag > 1e-6 ? 20.0 * log10(mag) : -120.0);
+        }
+
+        String out;
+        serializeJson(doc, out);
+        return make_json(200, out);
+    }
+
+    // -----------------------------------------------------------------------
+    // Capture ring control (GET /api/audio/rec?clear=1).  The audio itself is
+    // streamed as WAV by GET /api/audio/recording.wav in web_server.cpp.
+    // -----------------------------------------------------------------------
+    if (path == "/api/audio/rec" && is_get) {
+        if (get_query_param(query, "clear") == "1") {
+            audio_recorder_clear();
+        }
+        size_t samples = audio_recorder_snapshot();
+        JsonDocument doc;
+        doc["samples"]  = (uint32_t)samples;
+        doc["seconds"]  = (float)samples / (float)AUDIO_RECORDER_RATE;
+        doc["peak"]     = (uint32_t)audio_recorder_peak();
+        doc["rms"]      = audio_recorder_rms();
+        doc["rate"]     = (int)AUDIO_RECORDER_RATE;
+        doc["capacity_seconds"] = (int)AUDIO_RECORDER_MAX_SECONDS;
+        doc["streaming"] = uac_microphone_is_streaming() ? 1 : 0;
         String out;
         serializeJson(doc, out);
         return make_json(200, out);

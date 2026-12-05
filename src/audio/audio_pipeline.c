@@ -75,6 +75,13 @@ size_t audio_pipeline_feed_adpcm(audio_pipeline_t *pipeline, const uint8_t *adpc
     // 3. DC-Blocker (strips ~0-80Hz sub-bass and AC hum)
     audio_filter_dc_block(&pipeline->filter, pipeline->temp_pcm, samples_decoded);
 
+    // 3.5 Voice emphasis: 120 Hz high-pass + 9 dB high shelf above 2 kHz.
+    // The remote's mic is dull (peak ~300 Hz, -40 dB at 4 kHz) and the triangle
+    // smoother above costs another 6 dB at 4 kHz, which is exactly the band an
+    // ASR needs. Runs before the AGC so the level rides on the equalised signal;
+    // the raw decode peaks around 0.07 FS, so the shelf cannot clip here.
+    audio_filter_voice_eq(&pipeline->filter, pipeline->temp_pcm, samples_decoded);
+
     // 4. Dynamic AGC + Soft Clip
     // KEY: During the lead mute period, zero the samples BEFORE AGC so the peak envelope
     // sees silence and does NOT decay. This keeps gain locked at 1.0x (soft-start).
@@ -158,4 +165,15 @@ void audio_pipeline_stop_session(audio_pipeline_t *pipeline) {
     pipeline->lead_mute_remaining = 0;
     pipeline->fade_in_remaining = 0;
     audio_ring_buffer_clear(&pipeline->ring_buf);
+}
+
+void audio_pipeline_apply_eq(const audio_eq_config_t *cfg) {
+    if (!cfg) return;
+    // Configure against the live filter state so the change is audible on the
+    // very next decoded frame instead of only after the next voice session.
+    audio_filter_configure_eq(&g_audio_pipeline.filter, cfg);
+}
+
+void audio_pipeline_get_eq(audio_eq_config_t *out) {
+    audio_filter_get_eq_config(out);
 }

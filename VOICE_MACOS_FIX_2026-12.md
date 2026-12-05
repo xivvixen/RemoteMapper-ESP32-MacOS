@@ -158,4 +158,56 @@ curl -sS -F 'firmware=@.pio/build/esp32s3_n16r8/firmware.bin;filename=firmware.b
 - `Voice` 键是「按住说话」：松手后遥控器自己停流，主机侧无法续流。toggle 模式在松手后录到的是静音尾巴，需要用户按第二次结束。
 - 遥控器麦克风频响偏闷（能量峰 ~300 Hz，800 Hz −20 dB、4 kHz −40 dB）。豆包能识别；若要提升识别率可加预加重/高通补偿。
 - 吞吐靠「每包两个 1 ms 帧的音频」维持，若将来换控制器（真 DMA 模式）可以改回 32 字节包。
+- 录音缓冲固定 6 秒；语音键按住超过 6 秒时只保留最后 6 秒（网页里会提示时长）。
+
+## 12. 网页端音质调参 + 录音测试（2026-12-06）
+
+控制器页面新增页签 **「语音音质与录音测试」**（`src/web/web_ui.h` 里的 `#tab-audio`），不用改固件就能调 EQ、现场试听。
+
+### 12.1 均衡器（EQ）
+
+链路位置：`adpcm_decode_frame → declip → 3-tap lowpass → dc_block → **EQ** → lead_mute → AGC → fade_in → ring buffer → USB`。
+放在 AGC **之前**是有意的：ADPCM 解出来的原始峰值只有约 0.07 FS，抬 9 dB 也不会削波；放到 AGC 之后则会顶到限幅。
+
+两个 RBJ biquad 级联（`src/audio/audio_filter.c`）：
+
+| 参数 | 范围 | 默认 | 作用 |
+| --- | --- | --- | --- |
+| 低切（高通）频率 `hp_hz` | 40–400 Hz | 120 Hz | 压掉空调/呼吸/桌面震动，Q=0.7071 |
+| 高架转折 `shelf_hz` | 800–7000 Hz | 2000 Hz | 从这个频率往上整体抬升 |
+| 提升量 `gain_db` | −12…+18 dB | +9 dB | 咬字清晰度（齿音、辅音） |
+| 斜率 `slope` | 0.3–2.0 | 0.9 | 越大过渡越陡，只抬最高一段 |
+
+实测（同一句话，相对基频归一化谱）：3–6 kHz 从「比基频低 33–42 dB」变成「低 16–24 dB」，低频只让出 1.5 dB；豆包识别不受影响。
+
+参数写入 NVS 命名空间 `audio_eq`（key：`saved/en/hp/sh/gn/sl`），每次语音会话 `audio_filter_init()` 会按保存值重新设计系数，所以会话之间不会丢设置。
+
+### 12.2 录音测试（设备侧回放）
+
+`src/audio/audio_recorder.c` 在 PSRAM 里开一个 **6 秒 / 187 KB** 的环形缓冲，抽头放在 `uac_driver_xfer_cb()` 填充完 `s_tx_buf` **之后** —— 也就是说录到的就是主机真正收到的字节（已过 EQ 与 AGC），网页里听到什么，语音输入就收到什么。
+
+`GET /api/audio/recording.wav` 直接以 `setContentLength()` + `sendContent()` 分块写 socket，避免把 180 KB 拼成 `String` 打碎堆。
+
+### 12.3 新增接口
+
+| 方法与路径 | 说明 |
+| --- | --- |
+| `GET /api/audio/eq` | 读取当前曲线，返回 `curve_hz/curve_db`（48 点，50 Hz–8 kHz，由设备**真实**系数算出） |
+| `GET /api/audio/eq?en=1&hp=120&sh=2000&gn=9&sl=0.9[&save=1]` | 立即生效；`save=1` 才写 NVS |
+| `GET /api/audio/eq?reset=1[&save=1]` | 恢复出厂曲线 |
+| `GET /api/audio/rec[?clear=1]` | 清空/读取缓冲统计（样本数、时长、峰值、RMS） |
+| `GET /api/audio/recording.wav` | 6 秒缓冲回放（16 kHz / 单声道 / 16 bit） |
+
+网页交互细节：滑块松开 450 ms 自动下发（立刻能听出来），角标提示「已生效（未保存）」；点「应用并保存」才落 NVS。预设四档：关闭 / 温和（3 kHz +4 dB）/ 标准（2 kHz +9 dB）/ 明亮（1.8 kHz +13 dB）。
+
+自检（不需要遥控器，用 1 kHz 测试音验证抽头与 WAV 封装）：
+
+```bash
+curl -sS 'http://<ip>/api/audio/rec?clear=1'
+/tmp/halwav 103 5 /tmp/tt.wav &      # 让 macOS 打开 UAC 流
+curl -sS 'http://<ip>/api/test/tone?on=1'; sleep 2; curl -sS 'http://<ip>/api/test/tone?on=0'
+curl -sS -o /tmp/ring.wav 'http://<ip>/api/audio/recording.wav'
+```
+
+实测 `peak=12000`（满幅 1 kHz）、Goertzel 1000 Hz 功率远高于 250/500/2000 Hz 三个对照点 ⇒ 抽头位置与 WAV 头都正确。
 

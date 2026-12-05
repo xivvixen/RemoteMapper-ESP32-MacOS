@@ -258,6 +258,21 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
         .btn-outline:hover { background: var(--bg-hover); }
         .btn-danger { background: var(--accent-red); }
 
+        /* Voice EQ sliders + response curve + capture waveform */
+        .eq-switch-row { display: flex; align-items: center; gap: 10px; font-size: 14px; font-weight: 600; margin-bottom: 16px; cursor: pointer; }
+        .eq-switch-row input { width: 18px; height: 18px; accent-color: var(--accent-cyan); cursor: pointer; }
+        .eq-slider { margin-bottom: 16px; }
+        .eq-slider-head { display: flex; justify-content: space-between; align-items: baseline; font-size: 13px; color: var(--text-muted); margin-bottom: 6px; }
+        .eq-slider-head b { color: var(--accent-cyan); font-size: 14px; font-variant-numeric: tabular-nums; }
+        .eq-slider input[type=range] { width: 100%; accent-color: var(--accent-cyan); cursor: pointer; }
+        .eq-hint { font-size: 12px; color: var(--text-muted); line-height: 1.7; margin-top: 4px; }
+        .eq-curve-box { background: #0b0f17; border: 1px solid var(--border-color); border-radius: 10px; padding: 8px; }
+        .eq-curve-box canvas { width: 100%; height: auto; display: block; }
+        .eq-presets { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+        .eq-presets .btn { padding: 8px 12px; font-size: 13px; }
+        #rec-wave { width: 100%; height: auto; display: block; background: #0b0f17; border: 1px solid var(--border-color); border-radius: 10px; }
+        .audio-actions { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 14px; }
+
         .log-terminal { background: #000; border: 1px solid #1f2937; border-radius: 8px; padding: 12px; font-family: "SFMono-Regular", Consolas, Menlo, monospace; font-size: 12px; height: 520px; overflow-y: auto; color: #34d399; line-height: 1.6; white-space: pre-wrap; word-break: break-all; user-select: text; }
 
         /* Layer Navigation & Configuration */
@@ -407,6 +422,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
 
         <div class="tabs">
             <button class="tab-btn active" onclick="switchTab('tab-tester')">遥控器与改键测试</button>
+            <button class="tab-btn" onclick="switchTab('tab-audio')">语音音质与录音测试</button>
             <button class="tab-btn" onclick="switchTab('tab-ble')">蓝牙配对管理</button>
             <button class="tab-btn" onclick="switchTab('tab-logs')">运行日志</button>
             <button class="tab-btn" onclick="switchTab('tab-config')">配置管理</button>
@@ -568,6 +584,90 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
         </div>
 
         <!-- TAB 2: BLE Device Radar & Pairing Management -->
+        <!-- TAB: voice quality (EQ) + capture test -->
+        <div id="tab-audio" class="tab-content">
+            <div class="card">
+                <div class="card-header">
+                    <span>语音音质（EQ 均衡）</span>
+                    <span class="badge" id="eq-badge">读取中…</span>
+                </div>
+                <p class="eq-hint" style="margin-bottom:18px;">
+                    这颗遥控器麦克风的高频比低频低 30 dB 以上，听感发闷、识别率也吃亏。下面四个参数在音量自动增益<strong>之前</strong>做补偿：
+                    参数改完立刻生效，点「应用并保存」后写入设备，断电重启也保留。
+                </p>
+                <div class="grid-2" style="align-items:start;">
+                    <div>
+                        <label class="eq-switch-row">
+                            <input type="checkbox" id="eq-enabled" onchange="eqToggleSwitch()">
+                            <span>启用均衡（关闭后是完全原始的声音，可用于对比）</span>
+                        </label>
+
+                        <div class="eq-slider">
+                            <div class="eq-slider-head"><span>低切频率（高通）</span><b id="eq-hp-val">120 Hz</b></div>
+                            <input type="range" id="eq-hp" min="40" max="400" step="10" value="120" oninput="eqSliderChanged()">
+                            <div class="eq-hint">压掉空调声、呼吸声和桌面震动；人声基频 100–250 Hz，通常 100–150 Hz 最稳。</div>
+                        </div>
+
+                        <div class="eq-slider">
+                            <div class="eq-slider-head"><span>高架转折频率</span><b id="eq-shelf-val">2000 Hz</b></div>
+                            <input type="range" id="eq-shelf" min="800" max="7000" step="100" value="2000" oninput="eqSliderChanged()">
+                            <div class="eq-hint">从这个频率往上整体抬高；1.5–2.5 kHz 对应咬字清晰度（齿音、辅音）。</div>
+                        </div>
+
+                        <div class="eq-slider">
+                            <div class="eq-slider-head"><span>高架提升量</span><b id="eq-gain-val">+9.0 dB</b></div>
+                            <input type="range" id="eq-gain" min="-12" max="18" step="0.5" value="9" oninput="eqSliderChanged()">
+                            <div class="eq-hint">提太多会放大底噪和“嘶”声；+6 ~ +12 dB 是舒适区。</div>
+                        </div>
+
+                        <div class="eq-slider">
+                            <div class="eq-slider-head"><span>高架斜率</span><b id="eq-slope-val">0.90</b></div>
+                            <input type="range" id="eq-slope" min="0.3" max="2" step="0.05" value="0.9" oninput="eqSliderChanged()">
+                            <div class="eq-hint">越大过渡越陡（只抬最高的一段），越小整个中高频一起抬。</div>
+                        </div>
+
+                        <div class="audio-actions">
+                            <button class="btn" onclick="eqApply(true)">应用并保存</button>
+                            <button class="btn btn-outline" onclick="eqApply(false)">仅本次试听</button>
+                            <button class="btn btn-outline" onclick="eqReset()">恢复默认</button>
+                        </div>
+                    </div>
+                    <div>
+                        <div class="eq-curve-box">
+                            <canvas id="eq-curve" width="560" height="260"></canvas>
+                        </div>
+                        <div class="eq-hint" style="margin-top:8px;">上图为设备当前<strong>真实</strong>滤波响应（50 Hz–8 kHz，灰色为 0 dB 参考线）。</div>
+                        <div class="eq-presets">
+                            <button class="btn btn-outline" onclick="eqPreset('off')">关闭</button>
+                            <button class="btn btn-outline" onclick="eqPreset('soft')">温和</button>
+                            <button class="btn btn-outline" onclick="eqPreset('standard')">标准（推荐）</button>
+                            <button class="btn btn-outline" onclick="eqPreset('bright')">明亮</button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="card">
+                <div class="card-header">
+                    <span>录音测试（设备侧 6 秒回放）</span>
+                    <span class="badge" id="rec-badge">空闲</span>
+                </div>
+                <p class="eq-hint" style="margin-bottom:16px;">
+                    录下的是主机真正收到的声音（已过 EQ 与自动增益），所以听到什么，语音输入就收到什么。
+                    流程：点「开始录音」→ 按住遥控器语音键说一句话 → 松手 → 自动取回并画出波形。
+                </p>
+                <div class="audio-actions">
+                    <button class="btn" id="rec-start-btn" onclick="recStart()">开始录音</button>
+                    <button class="btn btn-outline" onclick="recLoad()">载入当前缓冲</button>
+                    <button class="btn btn-outline" onclick="recPlay()">播放</button>
+                    <a class="btn btn-outline" id="rec-download" href="/api/audio/recording.wav" download="remotemapper-mic.wav">下载 WAV</a>
+                    <span class="eq-hint" id="rec-info" style="margin:0;">尚未载入录音。</span>
+                </div>
+                <canvas id="rec-wave" width="1100" height="170"></canvas>
+                <div class="eq-hint" id="rec-hint" style="margin-top:8px;">波形为空说明这段时间主机没收到音频——先确认遥控器已连接、并按住了语音键。</div>
+            </div>
+        </div>
+
         <div id="tab-ble" class="tab-content">
             <!-- Section 1: Current BLE Pairing & Connection Status -->
             <div class="card">
@@ -1452,13 +1552,311 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
             });
         }
 
+        // ==================================================================
+        // 语音音质（EQ）+ 录音测试
+        // 参数改完 500 ms 后自动下发到设备（立即能听出来），点「应用并保存」
+        // 才会写入 NVS；曲线来自设备的真实滤波系数，不是前端估算。
+        // ==================================================================
+        let eqCurve = { hz: [], db: [] };
+        let eqTimer = null;
+        let recTimer = null;
+        let recUrl = null;
+
+        function eqBadge(text, ok) {
+            const el = document.getElementById('eq-badge');
+            if (!el) return;
+            el.textContent = text;
+            el.style.color = ok === false ? 'var(--accent-red)' : 'var(--accent-cyan)';
+        }
+
+        async function initAudioTab() {
+            await eqRefresh();
+            recDrawEmpty();
+        }
+
+        async function eqRefresh() {
+            try {
+                const res = await fetch('/api/audio/eq');
+                eqSnapshot(await res.json());
+            } catch (e) {
+                eqBadge('读取失败', false);
+            }
+        }
+
+        function eqSnapshot(d) {
+            eqCurve = { hz: d.curve_hz || [], db: d.curve_db || [] };
+            document.getElementById('eq-enabled').checked = !!d.enabled;
+            document.getElementById('eq-hp').value = Math.round(d.hp_hz);
+            document.getElementById('eq-shelf').value = Math.round(d.shelf_hz);
+            document.getElementById('eq-gain').value = d.gain_db;
+            document.getElementById('eq-slope').value = d.slope;
+            eqLabels();
+            eqDrawCurve();
+            eqBadge(d.enabled ? '设备已生效' : '均衡已关闭', true);
+        }
+
+        function eqLabels() {
+            document.getElementById('eq-hp-val').textContent = document.getElementById('eq-hp').value + ' Hz';
+            document.getElementById('eq-shelf-val').textContent = document.getElementById('eq-shelf').value + ' Hz';
+            const g = parseFloat(document.getElementById('eq-gain').value);
+            document.getElementById('eq-gain-val').textContent = (g > 0 ? '+' : '') + g.toFixed(1) + ' dB';
+            document.getElementById('eq-slope-val').textContent = parseFloat(document.getElementById('eq-slope').value).toFixed(2);
+        }
+
+        function eqSliderChanged() {
+            eqLabels();
+            eqBadge('改动未下发…', true);
+            if (eqTimer) clearTimeout(eqTimer);
+            eqTimer = setTimeout(() => eqApply(false), 450);
+        }
+
+        function eqToggleSwitch() {
+            if (eqTimer) clearTimeout(eqTimer);
+            eqApply(false);
+        }
+
+        async function eqApply(persist) {
+            const q = new URLSearchParams();
+            q.set('en', document.getElementById('eq-enabled').checked ? '1' : '0');
+            q.set('hp', document.getElementById('eq-hp').value);
+            q.set('sh', document.getElementById('eq-shelf').value);
+            q.set('gn', document.getElementById('eq-gain').value);
+            q.set('sl', document.getElementById('eq-slope').value);
+            if (persist) q.set('save', '1');
+            try {
+                const res = await fetch('/api/audio/eq?' + q.toString());
+                const d = await res.json();
+                eqSnapshot(d);
+                eqBadge(persist ? '已保存到设备' : '已生效（重启后恢复上次保存值）', true);
+            } catch (e) {
+                eqBadge('下发失败', false);
+            }
+        }
+
+        function eqPreset(name) {
+            const map = {
+                off:      { en: false, hp: 120, sh: 2000, gn: 0,  sl: 0.9 },
+                soft:     { en: true,  hp: 120, sh: 3000, gn: 4,  sl: 1.0 },
+                standard: { en: true,  hp: 120, sh: 2000, gn: 9,  sl: 0.9 },
+                bright:   { en: true,  hp: 100, sh: 1800, gn: 13, sl: 0.8 }
+            };
+            const p = map[name];
+            if (!p) return;
+            document.getElementById('eq-enabled').checked = p.en;
+            document.getElementById('eq-hp').value = p.hp;
+            document.getElementById('eq-shelf').value = p.sh;
+            document.getElementById('eq-gain').value = p.gn;
+            document.getElementById('eq-slope').value = p.sl;
+            eqLabels();
+            eqApply(false);
+        }
+
+        async function eqReset() {
+            try {
+                const res = await fetch('/api/audio/eq?reset=1&save=1');
+                eqSnapshot(await res.json());
+                eqBadge('已恢复默认并保存', true);
+            } catch (e) {
+                eqBadge('恢复失败', false);
+            }
+        }
+
+        function eqDrawCurve() {
+            const cv = document.getElementById('eq-curve');
+            if (!cv) return;
+            const ctx = cv.getContext('2d');
+            const W = cv.width, H = cv.height;
+            const padL = 46, padR = 12, padT = 14, padB = 26;
+            const fMin = 50, fMax = 8000, dbMin = -14, dbMax = 16;
+            const xOf = f => padL + (Math.log(f / fMin) / Math.log(fMax / fMin)) * (W - padL - padR);
+            const yOf = db => padT + (1 - (db - dbMin) / (dbMax - dbMin)) * (H - padT - padB);
+
+            ctx.clearRect(0, 0, W, H);
+            ctx.font = '11px -apple-system, BlinkMacSystemFont, sans-serif';
+            ctx.textBaseline = 'middle';
+
+            ctx.strokeStyle = '#1e293b';
+            ctx.lineWidth = 1;
+            [100, 200, 500, 1000, 2000, 4000, 8000].forEach(f => {
+                const x = xOf(f);
+                ctx.beginPath(); ctx.moveTo(x, padT); ctx.lineTo(x, H - padB); ctx.stroke();
+                ctx.fillStyle = '#64748b'; ctx.textAlign = 'center';
+                ctx.fillText(f >= 1000 ? (f / 1000) + 'k' : '' + f, x, H - padB + 13);
+            });
+            [-12, -6, 0, 6, 12].forEach(db => {
+                const y = yOf(db);
+                ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(W - padR, y); ctx.stroke();
+                ctx.fillStyle = '#64748b'; ctx.textAlign = 'right';
+                ctx.fillText((db > 0 ? '+' : '') + db + ' dB', padL - 6, y);
+            });
+
+            ctx.strokeStyle = '#475569';
+            ctx.setLineDash([4, 4]);
+            ctx.beginPath(); ctx.moveTo(padL, yOf(0)); ctx.lineTo(W - padR, yOf(0)); ctx.stroke();
+            ctx.setLineDash([]);
+
+            if (!eqCurve.hz.length) return;
+            ctx.beginPath();
+            eqCurve.hz.forEach((f, i) => {
+                const x = xOf(f), y = yOf(eqCurve.db[i]);
+                if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+            });
+            const grad = ctx.createLinearGradient(0, padT, 0, H - padB);
+            grad.addColorStop(0, '#06b6d4');
+            grad.addColorStop(1, '#3b82f6');
+            ctx.strokeStyle = grad;
+            ctx.lineWidth = 2.5;
+            ctx.stroke();
+            ctx.lineTo(xOf(eqCurve.hz[eqCurve.hz.length - 1]), yOf(0));
+            ctx.lineTo(xOf(eqCurve.hz[0]), yOf(0));
+            ctx.closePath();
+            ctx.fillStyle = 'rgba(6,182,212,0.12)';
+            ctx.fill();
+        }
+
+        function recBadge(text) {
+            const el = document.getElementById('rec-badge');
+            if (el) el.textContent = text;
+        }
+
+        function recHint(text) {
+            const el = document.getElementById('rec-hint');
+            if (el) el.textContent = text;
+        }
+
+        function recDrawEmpty() {
+            const cv = document.getElementById('rec-wave');
+            if (!cv) return;
+            const ctx = cv.getContext('2d');
+            ctx.clearRect(0, 0, cv.width, cv.height);
+            ctx.strokeStyle = '#1e293b';
+            ctx.beginPath();
+            ctx.moveTo(0, cv.height / 2);
+            ctx.lineTo(cv.width, cv.height / 2);
+            ctx.stroke();
+        }
+
+        async function recStart() {
+            try { await fetch('/api/audio/rec?clear=1&t=' + Date.now()); } catch (e) {}
+            recDrawEmpty();
+            document.getElementById('rec-info').textContent = '等待音频…';
+            recHint('现在按住遥控器语音键说一句话，松手后会自动取回（最多 6 秒）。');
+            const btn = document.getElementById('rec-start-btn');
+            if (btn) btn.disabled = true;
+            let left = 8;
+            recBadge('录音中 ' + left + 's');
+            if (recTimer) clearInterval(recTimer);
+            recTimer = setInterval(() => {
+                left--;
+                if (left <= 0) {
+                    clearInterval(recTimer);
+                    recTimer = null;
+                    if (btn) btn.disabled = false;
+                    recBadge('取回中…');
+                    recLoad();
+                } else {
+                    recBadge('录音中 ' + left + 's');
+                }
+            }, 1000);
+        }
+
+        function parseWav(buf) {
+            const dv = new DataView(buf);
+            let off = 12, rate = 16000;
+            while (off + 8 <= buf.byteLength) {
+                const id = String.fromCharCode(dv.getUint8(off), dv.getUint8(off + 1), dv.getUint8(off + 2), dv.getUint8(off + 3));
+                const size = dv.getUint32(off + 4, true);
+                if (id === 'fmt ') rate = dv.getUint32(off + 12, true);
+                if (id === 'data') return { offset: off + 8, size: Math.min(size, buf.byteLength - off - 8), rate: rate };
+                off += 8 + size + (size & 1);
+            }
+            return { offset: 44, size: Math.max(0, buf.byteLength - 44), rate: rate };
+        }
+
+        async function recLoad() {
+            recBadge('取回中…');
+            try {
+                const res = await fetch('/api/audio/recording.wav?t=' + Date.now());
+                if (!res.ok) throw new Error('HTTP ' + res.status);
+                const buf = await res.arrayBuffer();
+                const info = parseWav(buf);
+                if (info.size < 64) {
+                    recBadge('缓冲为空');
+                    recHint('这段时间设备没有向主机发送音频。请确认：遥控器已连接（蓝牙页签显示已连），并且语音键是「按住」而不是轻点。');
+                    return;
+                }
+                if (recUrl) URL.revokeObjectURL(recUrl);
+                recUrl = URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
+                recDrawWave(buf, info);
+                recBadge('已载入');
+            } catch (e) {
+                recBadge('取回失败');
+                recHint('取回录音失败：' + e.message);
+            }
+        }
+
+        function recDrawWave(buf, info) {
+            const cv = document.getElementById('rec-wave');
+            const ctx = cv.getContext('2d');
+            const W = cv.width, H = cv.height;
+            const n = Math.floor(info.size / 2);
+            recDrawEmpty();
+            if (!n) return;
+            const samples = new Int16Array(buf, info.offset, n);
+            let peak = 0, sum = 0;
+            for (let i = 0; i < n; i++) {
+                const v = samples[i];
+                const a = v < 0 ? -v : v;
+                if (a > peak) peak = a;
+                sum += v * v;
+            }
+            const rms = Math.sqrt(sum / n);
+            const mid = H / 2;
+            const per = n / W;
+            ctx.strokeStyle = '#06b6d4';
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            for (let c = 0; c < W; c++) {
+                const s = Math.floor(c * per);
+                const e = Math.min(n, Math.floor((c + 1) * per));
+                if (e <= s) continue;
+                let lo = 32767, hi = -32768;
+                for (let i = s; i < e; i++) {
+                    const v = samples[i];
+                    if (v < lo) lo = v;
+                    if (v > hi) hi = v;
+                }
+                ctx.moveTo(c + 0.5, mid - (hi / 32768) * mid);
+                ctx.lineTo(c + 0.5, mid - (lo / 32768) * mid);
+            }
+            ctx.stroke();
+
+            const db = v => (v > 0 ? (20 * Math.log10(v / 32768)).toFixed(1) + ' dBFS' : '-∞');
+            const secs = n / info.rate;
+            document.getElementById('rec-info').textContent =
+                '时长 ' + secs.toFixed(2) + ' s · 峰值 ' + db(peak) + ' · RMS ' + db(rms);
+            recHint(peak < 300
+                ? '几乎全是静音：注意「按住」语音键的时机，松手会立刻停止送音频。'
+                : '有声音了，点「播放」听一下经过 EQ 的效果，再决定要不要调参数。');
+        }
+
+        function recPlay() {
+            if (!recUrl) {
+                recLoad().then(() => { if (recUrl) new Audio(recUrl).play(); });
+                return;
+            }
+            new Audio(recUrl).play();
+        }
+
         function switchTab(id) {
             document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
             document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
             if (event && event.target) event.target.classList.add('active');
             const targetEl = document.getElementById(id);
             if (targetEl) targetEl.classList.add('active');
-            if (id === 'tab-ble') {
+            if (id === 'tab-audio') {
+                initAudioTab();
+            } else if (id === 'tab-ble') {
                 refreshBleInfo();
             } else if (id === 'tab-logs') {
                 refreshLogs();

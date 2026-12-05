@@ -5,6 +5,8 @@
 #include "wifi/wifi_manager.h"
 #include "web/web_server.h"
 #include "audio/audio_pipeline.h"
+#include "audio/audio_eq_settings.h"
+#include "audio/audio_recorder.h"
 #include "keymap/key_state_machine.h"
 #include "keymap/key_config_storage.h"
 #include "usb/usb_composite.h"
@@ -58,6 +60,8 @@ void setup() {
 
     // 3. Initialize Audio Pipeline
     audio_pipeline_init(&g_audio_pipeline);
+    audio_eq_settings_init();   // restore the user's voice-emphasis curve
+    audio_recorder_init();      // PSRAM ring for the web recording test
     app_log("INIT", "Audio Pipeline initialized (16kHz 16-bit Mono UAC 1.0)");
 
     // 4. Initialize Key Engine with USB HID dispatcher callback and restore NVS mappings

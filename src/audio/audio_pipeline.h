@@ -83,6 +83,20 @@ size_t audio_pipeline_read_for_usb(audio_pipeline_t *pipeline, int16_t *out_pcm,
  */
 void audio_pipeline_stop_session(audio_pipeline_t *pipeline);
 
+/**
+ * @brief Re-design the voice-emphasis EQ on the live filter stage
+ *
+ * Safe to call at any time from the web/API task: the coefficients are written
+ * in one go and the audio path only ever *uses* them, so at worst a single
+ * sample is filtered with the previous curve.
+ */
+void audio_pipeline_apply_eq(const audio_eq_config_t *cfg);
+
+/**
+ * @brief Read back the EQ curve currently applied to the pipeline
+ */
+void audio_pipeline_get_eq(audio_eq_config_t *out);
+
 #ifdef __cplusplus
 }
 #endif

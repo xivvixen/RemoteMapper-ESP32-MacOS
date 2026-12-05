@@ -2,6 +2,7 @@
 #include "esp32-hal-tinyusb.h"
 #include "led_indicator.h"
 #include "audio/audio_pipeline.h"
+#include "audio/audio_recorder.h"
 #include "log/app_log.h"
 #include "tusb.h"
 #include "device/usbd_pvt.h"
@@ -508,6 +509,9 @@ static bool uac_driver_xfer_cb(uint8_t rhport, uint8_t ep_addr,
             } else if (!s_mic_mute) {
                 audio_pipeline_read_for_usb(&g_audio_pipeline, s_tx_buf, UAC_XFER_SAMPLES);
             }
+            // Tap AFTER the pipeline (EQ + AGC, and the silence/fade path above)
+            // so /api/audio/recording.wav replays exactly what the host receives.
+            audio_recorder_push(s_tx_buf, UAC_XFER_SAMPLES);
             // Queue the next packet.  See the parity note above for why the
             // packet itself has to carry two frames' worth of samples instead
             // of trying to hit every frame.

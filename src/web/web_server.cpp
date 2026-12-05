@@ -3,13 +3,62 @@
 #include "api_router.h"
 #include "log/app_log.h"
 #include "ota/ota_manager.h"
+#include "audio/audio_recorder.h"
 #include <WebServer.h>
+
+static WebServer s_server(80);
+
+// ---------------------------------------------------------------------------
+// GET /api/audio/recording.wav
+//
+// Streams the PSRAM capture ring as a 16 kHz mono 16-bit WAV so the browser can
+// play back exactly what the host is receiving (post EQ + post AGC).  The body
+// is written straight to the socket: a 192 KB String would fragment the heap,
+// and setContentLength() + sendContent() is what WebServer expects for binary.
+// ---------------------------------------------------------------------------
+static void handle_audio_wav() {
+    const size_t samples = audio_recorder_snapshot();
+    const int16_t *pcm = audio_recorder_snapshot_data();
+    const uint32_t data_bytes = (uint32_t)(samples * sizeof(int16_t));
+    const uint32_t rate = AUDIO_RECORDER_RATE;
+
+    uint8_t hdr[44];
+    memcpy(hdr + 0, "RIFF", 4);
+    uint32_t riff = 36u + data_bytes;
+    hdr[4] = riff & 0xFF; hdr[5] = (riff >> 8) & 0xFF; hdr[6] = (riff >> 16) & 0xFF; hdr[7] = (riff >> 24) & 0xFF;
+    memcpy(hdr + 8, "WAVEfmt ", 8);
+    hdr[16] = 16; hdr[17] = 0; hdr[18] = 0; hdr[19] = 0;   // fmt chunk size
+    hdr[20] = 1;  hdr[21] = 0;                              // PCM
+    hdr[22] = 1;  hdr[23] = 0;                              // mono
+    hdr[24] = rate & 0xFF; hdr[25] = (rate >> 8) & 0xFF; hdr[26] = (rate >> 16) & 0xFF; hdr[27] = (rate >> 24) & 0xFF;
+    uint32_t byte_rate = rate * 2u;
+    hdr[28] = byte_rate & 0xFF; hdr[29] = (byte_rate >> 8) & 0xFF; hdr[30] = (byte_rate >> 16) & 0xFF; hdr[31] = (byte_rate >> 24) & 0xFF;
+    hdr[32] = 2; hdr[33] = 0;                               // block align
+    hdr[34] = 16; hdr[35] = 0;                              // bits per sample
+    memcpy(hdr + 36, "data", 4);
+    hdr[40] = data_bytes & 0xFF; hdr[41] = (data_bytes >> 8) & 0xFF;
+    hdr[42] = (data_bytes >> 16) & 0xFF; hdr[43] = (data_bytes >> 24) & 0xFF;
+
+    s_server.sendHeader("Cache-Control", "no-store");
+    s_server.setContentLength(44u + data_bytes);
+    s_server.send(200, "audio/wav", "");
+    s_server.sendContent((const char *)hdr, sizeof(hdr));
+
+    const uint8_t *bytes = (const uint8_t *)pcm;
+    size_t offset = 0;
+    while (offset < data_bytes) {
+        size_t chunk = data_bytes - offset;
+        if (chunk > 2048) chunk = 2048;
+        s_server.sendContent((const char *)(bytes + offset), chunk);
+        offset += chunk;
+        delay(0);   // let the WiFi/TCP task drain between writes
+    }
+    s_server.client().flush();
+}
 
 #ifndef REMOTEMAPPER_OTA
 #define REMOTEMAPPER_OTA 0
 #endif
-
-static WebServer s_server(80);
 
 static void handle_root() {
     s_server.sendHeader("Connection", "close");
@@ -115,6 +164,7 @@ static void handle_captive_portal() {
 
 void web_server_init(void) {
     s_server.on("/", HTTP_GET, handle_root);
+    s_server.on("/api/audio/recording.wav", HTTP_GET, handle_audio_wav);
 
     const char* get_routes[] = {
         "/api/status", "/api/logs", "/api/wifi/scan", "/api/keymap",
@@ -124,7 +174,9 @@ void web_server_init(void) {
         // Diagnostic endpoints implemented in api_router.cpp.  They must be
         // whitelisted here: any unregistered path falls through to
         // handle_captive_portal() and answers 302 to 192.168.4.1.
-        "/api/test/tone", "/api/test/mic"
+        "/api/test/tone", "/api/test/mic", "/api/test/eq",
+        // Voice emphasis tuning + capture playback for the Web UI.
+        "/api/audio/eq", "/api/audio/rec"
     };
     for (const char* r : get_routes) {
         s_server.on(r, HTTP_GET, handle_api_get);
