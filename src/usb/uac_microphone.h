@@ -19,6 +19,8 @@ uint32_t uac_microphone_get_tx_ok(void);
 uint32_t uac_microphone_get_tx_zero(void);
 uint32_t uac_microphone_get_tx_err(void);
 uint32_t uac_microphone_get_tx_fail(void);
+// Completion cadence histogram: bins are <1.5 ms, <2.5 ms, <4 ms and the rest.
+uint32_t uac_microphone_get_gap_bin(int index);
 uint8_t  uac_microphone_get_alt(void);
 
 #ifdef __cplusplus

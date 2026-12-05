@@ -75,6 +75,10 @@ ApiResponse api_dispatch(const String& method, const String& uri, const String& 
         doc["uac_tx_zero"] = uac_microphone_get_tx_zero();
         doc["uac_tx_err"] = uac_microphone_get_tx_err();
         doc["uac_tx_fail"] = uac_microphone_get_tx_fail();
+        doc["uac_gap1ms"] = uac_microphone_get_gap_bin(0);
+        doc["uac_gap2ms"] = uac_microphone_get_gap_bin(1);
+        doc["uac_gap4ms"] = uac_microphone_get_gap_bin(2);
+        doc["uac_gapbig"] = uac_microphone_get_gap_bin(3);
         doc["uac_test_tone"] = uac_microphone_test_tone_active() ? 1 : 0;
         doc["voice_toggle_active"] = usb_hid_voice_toggle_active() ? 1 : 0;
         doc["voice_mic_open"] = ble_remote_mic_is_open() ? 1 : 0;

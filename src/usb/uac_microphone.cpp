@@ -22,7 +22,32 @@ static bool          s_uac_initialized = false;
 static uint8_t  s_mic_mute   = 0;
 static int16_t  s_mic_volume = 0x0000;
 
-static DRAM_ATTR int16_t s_tx_buf[32]; // 32 samples (64 bytes) for 2ms batches
+// One USB audio packet carries 16 samples (1 ms @ 16 kHz, 32 bytes).  A single
+// DWC2 transfer is however allowed to span many packets: we queue 16 packets
+// (256 samples, 16 ms of audio) per transfer so that a short-lived "host opened
+// the stream then closed it again" window still delivers a continuous block of
+// audio instead of a single packet.
+// USB audio endpoint geometry.  A full-speed isochronous IN endpoint carries
+// UAC_EP_WMAX bytes every UAC_EP_INTERVAL frames (1 frame = 1 ms), and 16 kHz
+// mono 16-bit needs 32 bytes per ms on average.  32 B @ 1 ms is the textbook
+// choice, but this controller can only satisfy one transfer every ~2 ms (the
+// completion interrupt and the re-arm always miss the next frame), so the host
+// received just ~500 of the 1000 packets it asked for and the whole stream ran
+// at half speed.  Carrying more audio per packet keeps the *average* rate right
+// even with a 2 ms re-arm: 64 B @ 2 ms, or 128 B @ 4 ms for extra slack.
+#ifndef UAC_EP_WMAX
+#define UAC_EP_WMAX        32
+#endif
+#ifndef UAC_EP_INTERVAL
+#define UAC_EP_INTERVAL    1
+#endif
+#define UAC_PKT_BYTES      UAC_EP_WMAX
+#define UAC_PKTS_PER_XFER  1
+#define UAC_XFER_BYTES     (UAC_PKT_BYTES * UAC_PKTS_PER_XFER)
+#define UAC_XFER_SAMPLES   (UAC_XFER_BYTES / 2)
+// The buffer MUST be 4-byte aligned: the DWC2 controller DMA-fetches the packet
+// payload and silently truncates transfers whose buffer is not word aligned.
+static DRAM_ATTR __attribute__((aligned(4))) int16_t s_tx_buf[UAC_XFER_SAMPLES];
 
 // We cannot use xfer_cb because queuing inside xfer_cb misses alternating frames (500Hz).
 // The solution: A dedicated 500Hz FreeRTOS task (every 2ms). It reads 32 samples
@@ -40,7 +65,48 @@ static volatile uint32_t s_tx_ok   = 0;   // completions that carried a payload
 static volatile uint32_t s_tx_zero = 0;   // completions with 0 bytes transferred
 static volatile uint32_t s_tx_err  = 0;   // completions with a non-success result
 static volatile uint32_t s_tx_fail = 0;   // usbd_edpt_xfer() rejects
+// Gap between two isochronous completions, binned in microseconds buckets.  The
+// host asks for exactly one packet per frame, so a healthy stream lands in bin 0
+// (about 1000 us apart) about a thousand times per second.
+static volatile uint32_t s_gap_bins[4] = {0, 0, 0, 0};
 static volatile int      s_tx_last_result = -1;
+
+// SET_INTERFACE / queue diagnostics.  macOS probes the streaming interface at
+// ~83 alt=1 / alt=0 pairs per second, so logging every single event drowns the
+// log ring.  These counters are summarised once per second instead.
+static volatile uint32_t s_dbg_alt1     = 0; // alt=1 requests seen
+static volatile uint32_t s_dbg_alt0     = 0; // alt=0 requests seen
+static volatile uint32_t s_dbg_q_ok     = 0; // isochronous IN transfer queued
+static volatile uint32_t s_dbg_q_busy   = 0; // skipped: endpoint still busy
+static uint32_t          s_dbg_verbose  = 0; // number of events logged verbosely
+static uint32_t          s_dbg_last_ms  = 0; // last summary timestamp
+
+// Tiny event trace: it answers the one question the counters cannot, namely
+// "when exactly does the isochronous transfer complete relative to the host's
+// alt=1 / alt=0 dance?"  Dumped on the first few alt=0 transitions.
+static char     s_trace[40][8];
+static uint8_t  s_trace_n = 0;
+static uint32_t s_trace_dumps = 0;
+
+static void uac_trace(char tag, uint32_t val) {
+    if (s_trace_n >= 40) return;
+    snprintf(s_trace[s_trace_n], sizeof(s_trace[0]), "%c%lu@%lu", tag,
+             (unsigned long)val, (unsigned long)(uint32_t)millis());
+    s_trace_n++;
+}
+
+static void uac_trace_dump(const char* why) {
+    if (s_trace_dumps >= 3 || s_trace_n == 0) { s_trace_n = 0; return; }
+    s_trace_dumps++;
+    for (uint8_t i = 0; i < s_trace_n; i += 4) {
+        app_log("UAC", "trace %s %s %s %s", s_trace[i],
+                (i + 1 < s_trace_n) ? s_trace[i + 1] : "",
+                (i + 2 < s_trace_n) ? s_trace[i + 2] : "",
+                (i + 3 < s_trace_n) ? s_trace[i + 3] : "");
+    }
+    app_log("UAC", "trace end (%s)", why);
+    s_trace_n = 0;
+}
 
 // Built-in 1 kHz test tone: verifies the whole UAC path (device -> host)
 // without touching the remote control at all. 16 samples per cycle @ 16 kHz.
@@ -51,6 +117,26 @@ static const int16_t  s_tone_lut[16] = {
     0, -4592, -8485, -11087, -12000, -11087, -8485, -4592
 };
 
+// ---------------------------------------------------------------------------
+// Isochronous frame parity
+// ---------------------------------------------------------------------------
+// DWC2 sends an armed isochronous IN packet on the next frame whose parity
+// matches DIEPCTL.SODDFRM / SEVNFRM.  When the packet is queued from the
+// completion callback the core sits in the *following* frame already, so a
+// "wrong" parity costs a whole extra frame - one packet every 2 ms instead of
+// every 1 ms, which is exactly the half-rate stream measured on macOS
+// (gap histogram showed 100 % of completions in the 1.5-2.5 ms bucket).
+// Re-programming the bit right after the transfer is queued points the packet
+// at the very next frame.
+static void uac_aim_at_next_frame(void) {
+    if (s_uac_ep_in == 0 || s_uac_ep_in >= 7U) return;
+    uint32_t ctl = USB0.in_ep_reg[s_uac_ep_in].diepctl;
+    bool next_is_odd = (ctl & (1U << 16)) != 0;   // EONUM
+    if (next_is_odd) ctl |=  (1U << 28);          // SODDFRM
+    else             ctl |=  (1U << 29);          // SEVNFRM
+    USB0.in_ep_reg[s_uac_ep_in].diepctl = ctl;
+}
+
 static void uac_rearm_iso_endpoint(uint8_t rhport, bool flip_frame_parity) {
     uint8_t ep_addr = (uint8_t)(s_uac_ep_in | 0x80);
     if (!s_uac_ep_opened) {
@@ -60,12 +146,20 @@ static void uac_rearm_iso_endpoint(uint8_t rhport, bool flip_frame_parity) {
         ep.bEndpointAddress = ep_addr;
         ep.bmAttributes.xfer = TUSB_XFER_ISOCHRONOUS;
         ep.bmAttributes.sync = 1;
-        ep.wMaxPacketSize   = 64;
-        ep.bInterval        = 2;
+        ep.wMaxPacketSize   = UAC_EP_WMAX;
+        ep.bInterval        = UAC_EP_INTERVAL;
         s_uac_ep_opened = usbd_edpt_open(rhport, &ep);
         if (!s_uac_ep_opened) {
-            app_log("UAC", "Warning: usbd_edpt_open(0x%02X) failed", ep_addr);
-            return;
+            // The endpoint is normally already opened by uac_driver_open() when the
+            // host selects the configuration; a second open() then fails even though
+            // the endpoint is perfectly usable. Only bail out when it really is not.
+            if (usbd_edpt_ready(rhport, ep_addr)) {
+                s_uac_ep_opened = true;
+                app_log("UAC", "EP 0x%02X already open, reusing it", ep_addr);
+            } else {
+                app_log("UAC", "Warning: usbd_edpt_open(0x%02X) failed", ep_addr);
+                return;
+            }
         }
     }
 
@@ -79,10 +173,19 @@ static void uac_rearm_iso_endpoint(uint8_t rhport, bool flip_frame_parity) {
     }
 
     if (!usbd_edpt_busy(rhport, ep_addr)) {
-        memset(s_tx_buf, 0, 64);
-        if (!USB_EDPT_XFER(rhport, ep_addr, s_tx_buf, 64)) {
+        memset(s_tx_buf, 0, UAC_XFER_BYTES);
+        if (!USB_EDPT_XFER(rhport, ep_addr, s_tx_buf, UAC_XFER_BYTES)) {
             app_log("UAC", "Warning: initial usbd_edpt_xfer(0x%02X) failed", ep_addr);
+        } else {
+            s_dbg_q_ok++;
+            uac_trace('Q', UAC_XFER_BYTES);
         }
+    } else {
+        // The host paused polling while a transfer was still queued; DWC2 offers
+        // no usbd_edpt_abort() in this TinyUSB version, so the stale transfer is
+        // simply allowed to complete on the next frame.
+        s_dbg_q_busy++;
+        uac_trace('S', 0);
     }
 }
 
@@ -155,8 +258,19 @@ static uint16_t uac_load_descriptor(uint8_t *dst, uint8_t *itf) {
         0x07, 0x24, 0x01, 0x03, 0x01, 0x01, 0x00,
         // 10. Format Type I (16kHz, 16-bit, Mono) — 11 bytes
         0x0B, 0x24, 0x02, 0x01, 0x01, 0x02, 0x10, 0x01, 0x80, 0x3E, 0x00,
-        // 11. Isochronous Endpoint — 9 bytes (wMaxPacketSize=64, bInterval=2)
-        0x09, 0x05, (uint8_t)(s_uac_ep_in | 0x80), 0x05, 0x40, 0x00, 0x02, 0x00, 0x00,
+        // 11. Isochronous Endpoint — 9 bytes (wMaxPacketSize=32, bInterval=1)
+        // One packet per 1 ms frame = 16 samples of 16 kHz mono.  bInterval=2
+        // (one packet every other frame) made macOS AudUSBAudio give up after
+        // ~12 ms of streaming, so every probe window only ever carried a single
+        // packet.
+        // bmAttributes 0x01 = isochronous, adaptive.  It used to be 0x05
+        // (asynchronous) which a UAC 1.0 source may only use together with a
+        // feedback endpoint; macOS AudUSBAudio refuses to start such a stream
+        // outright (AudioOutputUnitStart -> OSStatus 35) while Windows/Linux
+        // tolerate it.  Adaptive needs no feedback endpoint.
+        0x09, 0x05, (uint8_t)(s_uac_ep_in | 0x80), 0x01,
+        (uint8_t)(UAC_EP_WMAX & 0xFF), (uint8_t)((UAC_EP_WMAX >> 8) & 0xFF),
+        UAC_EP_INTERVAL, 0x00, 0x00,
         // 12. CS Endpoint General — 7 bytes
         0x07, 0x25, 0x01, 0x00, 0x00, 0x00, 0x00
     };
@@ -227,21 +341,42 @@ static bool uac_driver_control_xfer_cb(uint8_t rhport, uint8_t stage,
             uint8_t alt = (uint8_t)req->wValue;
             s_uac_alt       = alt;
             s_uac_streaming = (alt == 1);
-            app_log("UAC", "SET_INTERFACE itf=%u alt=%u (streaming=%d, mute=%u)",
-                    itf, alt, s_uac_streaming ? 1 : 0, s_mic_mute);
+            if (alt == 1) s_dbg_alt1++; else s_dbg_alt0++;
+            uac_trace(alt == 1 ? 'A' : 'a', 0);
+            // macOS retries the streaming interface dozens of times per second;
+            // log the first few transitions verbosely, then one summary line per
+            // second so the ring buffer still keeps the TX / warning records.
+            uint32_t now_ms = (uint32_t)millis();
+            if (s_dbg_verbose < 4) {
+                s_dbg_verbose++;
+                s_dbg_last_ms = now_ms;
+                app_log("UAC", "SET_INTERFACE itf=%u alt=%u (streaming=%d, mute=%u)",
+                        itf, alt, s_uac_streaming ? 1 : 0, s_mic_mute);
+            } else if ((uint32_t)(now_ms - s_dbg_last_ms) >= 1000) {
+                s_dbg_last_ms = now_ms;
+                app_log("UAC", "alt1=%lu alt0=%lu queued=%lu busy=%lu tx_ok=%lu cb=%lu err=%lu",
+                        (unsigned long)s_dbg_alt1, (unsigned long)s_dbg_alt0,
+                        (unsigned long)s_dbg_q_ok, (unsigned long)s_dbg_q_busy,
+                        (unsigned long)s_tx_ok, (unsigned long)s_xfer_cb_count,
+                        (unsigned long)s_tx_err);
+            }
             
             if (alt == 1) {
                 uac_rearm_iso_endpoint(rhport, false);
-            } else if (s_uac_ep_opened) {
-                // A host (macOS AppleUSBAudio) probes alt=1 -> alt=0 in a tight loop.
-                // Leaving the DWC2 endpoint enabled across that transition was what
-                // made every later alt=1 attempt silent: the probe cycle ran 22 times,
-                // ~12 ms each, then the host gave up permanently. Closing the endpoint
-                // here guarantees the next alt=1 re-opens it in a clean state.
+            } else {
+                // alt=0 only means "the host stopped polling"; the endpoint itself
+                // must stay open. Closing it here was the bug behind the endless
+                // macOS alt=1 / alt=0 probe loop: DWC2 refuses to re-open an
+                // isochronous IN endpoint that was closed, so every following alt=1
+                // logged "usbd_edpt_open(0x83) failed" and the host never received a
+                // single packet. xfer_cb() already stops re-arming while
+                // streaming == 0, so keeping the endpoint open lets the next alt=1
+                // resume instantly.
                 uint8_t ep_addr = (uint8_t)(s_uac_ep_in | 0x80);
-                usbd_edpt_close(rhport, ep_addr);
-                s_uac_ep_opened = false;
-                app_log("UAC", "Closed EP 0x%02X on alt=0 for a clean reopen", ep_addr);
+                if (!s_uac_ep_opened) {
+                    app_log("UAC", "alt=0 but EP 0x%02X is not open", ep_addr);
+                }
+                uac_trace_dump("alt0");
             }
             return tud_control_status(rhport, req);
         } else if (req->bRequest == TUSB_REQ_GET_INTERFACE) {
@@ -256,24 +391,62 @@ static bool uac_driver_control_xfer_cb(uint8_t rhport, uint8_t stage,
 
     // 2. Class-Specific USB Requests
     if (req->bmRequestType_bit.type == TUSB_REQ_TYPE_CLASS) {
-        uint8_t target_itf = (uint8_t)req->wIndex;
-        if (target_itf != s_uac_itf_ac && target_itf != s_uac_itf_as && target_itf != 0x02) {
-            return false; // Crucial: Let HID / CDC class drivers handle their own class requests!
+        uint8_t idx = (uint8_t)req->wIndex;
+        uint8_t r   = req->bRequest;
+        uint8_t cs  = (uint8_t)(req->wValue >> 8);
+        bool    idx_is_ep = (idx & 0x80U) != 0;   // endpoint targeted (0x83)
+        // Audio function: the AC interface, the AS interface(s) and our IN
+        // endpoint.  Everything else belongs to HID / CDC and must fall through.
+        if (!idx_is_ep && idx != s_uac_itf_ac && idx != s_uac_itf_as && idx != 0x02) {
+            return false;
         }
-        uint8_t r  = req->bRequest;
-        uint8_t cs = (uint8_t)(req->wValue >> 8);
-        if (r == 0x81) {   // GET_CUR
-            if (cs == 0x01) return tud_control_xfer(rhport, req, &s_mic_mute,   1);
-            else             return tud_control_xfer(rhport, req, &s_mic_volume, 2);
+        // Every one of these requests used to be answered blindly with the mute
+        // byte, which is only correct for "GET_CUR MUTE on the Feature Unit".
+        // A GET_CUR SAMPLING_FREQ answered with one byte instead of three makes
+        // macOS AudUSBAudio conclude the stream format is unusable and request a
+        // configuration change right after starting IO.  Log them once so the
+        // host's real request pattern stays visible.
+        static uint32_t s_ctl_logged = 0;
+        if (s_ctl_logged < 20) {
+            s_ctl_logged++;
+            app_log("UAC", "ctl r=0x%02X cs=0x%02X idx=0x%02X len=%u dir_in=%d",
+                    r, cs, idx, (unsigned)req->wLength,
+                    req->bmRequestType_bit.direction == TUSB_DIR_IN ? 1 : 0);
         }
-        if (r == 0x01) {   // SET_CUR
-            if (cs == 0x01) return tud_control_xfer(rhport, req, &s_mic_mute,   1);
-            else             return tud_control_xfer(rhport, req, &s_mic_volume, 2);
+
+        // Sampling frequency control (AS interface or the streaming endpoint):
+        // 3-byte little endian value, we only ever offer 16000 Hz.
+        static uint8_t s_rate[3] = { 0x80, 0x3E, 0x00 }; // 16000
+        if ((idx_is_ep || idx == s_uac_itf_as) && cs == 0x01 && (r == 0x81 || r == 0x01)) {
+            if (r == 0x81) return tud_control_xfer(rhport, req, s_rate, 3);
+            return tud_control_xfer(rhport, req, s_rate, 3); // accept / ignore new rate
         }
-        static int16_t vol_min = -32768, vol_max = 0, vol_res = 256;
-        if (r == 0x82) return tud_control_xfer(rhport, req, &vol_min, 2);
-        if (r == 0x83) return tud_control_xfer(rhport, req, &vol_max, 2);
-        if (r == 0x84) return tud_control_xfer(rhport, req, &vol_res, 2);
+        // GET_MIN / GET_MAX / GET_RES for the same control.
+        if ((idx_is_ep || idx == s_uac_itf_as) && (r == 0x82 || r == 0x83 || r == 0x84)) {
+            static uint8_t s_rate_only[3] = { 0x80, 0x3E, 0x00 };
+            return tud_control_xfer(rhport, req, s_rate_only, 3);
+        }
+        // GET_MEM: one zero byte, used by the host to pad a request.
+        if (r == 0x85) {
+            static uint8_t s_mem0 = 0;
+            return tud_control_xfer(rhport, req, &s_mem0, 1);
+        }
+
+        // Feature Unit (mute / volume) requests are addressed to the AC interface.
+        if (!idx_is_ep && idx == s_uac_itf_ac) {
+            if (r == 0x81) {   // GET_CUR
+                if (cs == 0x01) return tud_control_xfer(rhport, req, &s_mic_mute,   1);
+                if (cs == 0x02) return tud_control_xfer(rhport, req, &s_mic_volume, 2);
+            }
+            if (r == 0x01) {   // SET_CUR
+                if (cs == 0x01) return tud_control_xfer(rhport, req, &s_mic_mute,   1);
+                if (cs == 0x02) return tud_control_xfer(rhport, req, &s_mic_volume, 2);
+            }
+            static int16_t vol_min = -32768, vol_max = 0, vol_res = 256;
+            if (r == 0x82) return tud_control_xfer(rhport, req, &vol_min, 2);
+            if (r == 0x83) return tud_control_xfer(rhport, req, &vol_max, 2);
+            if (r == 0x84) return tud_control_xfer(rhport, req, &vol_res, 2);
+        }
         return false;
     }
     return false;
@@ -285,6 +458,19 @@ static bool uac_driver_xfer_cb(uint8_t rhport, uint8_t ep_addr,
         s_tx_last_result = (int)result;
         if (result != XFER_RESULT_SUCCESS) s_tx_err++;
         if (xferred_bytes == 0) s_tx_zero++; else s_tx_ok++;
+        uac_trace('C', xferred_bytes);
+        {
+            static uint32_t s_last_us = 0;
+            uint32_t now_us = (uint32_t)micros();
+            if (s_last_us) {
+                uint32_t d = now_us - s_last_us;
+                if (d < 1500)      s_gap_bins[0]++;
+                else if (d < 2500) s_gap_bins[1]++;
+                else if (d < 4000) s_gap_bins[2]++;
+                else               s_gap_bins[3]++;
+            }
+            s_last_us = now_us;
+        }
 
         // Log the very first completions: "result=0 bytes=64" means the endpoint
         // works and the host is draining it; "bytes=0" or a non-zero result means
@@ -298,23 +484,26 @@ static bool uac_driver_xfer_cb(uint8_t rhport, uint8_t ep_addr,
         }
 
         if (s_uac_streaming) {
-            memset(s_tx_buf, 0, 64);
+            memset(s_tx_buf, 0, UAC_XFER_BYTES);
             if (s_test_tone) {
-                for (int i = 0; i < 32; i++) {
+                for (int i = 0; i < UAC_XFER_SAMPLES; i++) {
                     s_tx_buf[i] = s_tone_lut[s_tone_idx & 0x0F];
                     s_tone_idx++;
                 }
             } else if (!s_mic_mute) {
-                audio_pipeline_read_for_usb(&g_audio_pipeline, s_tx_buf, 32);
+                audio_pipeline_read_for_usb(&g_audio_pipeline, s_tx_buf, UAC_XFER_SAMPLES);
             }
-            if (!USB_EDPT_XFER(rhport, ep_addr, s_tx_buf, 64)) {
+            if (!USB_EDPT_XFER(rhport, ep_addr, s_tx_buf, UAC_XFER_BYTES)) {
                 s_tx_fail++;
+                uac_trace('F', 0);
                 static uint32_t s_last_fail_log_ms = 0;
                 uint32_t now = millis();
                 if (now - s_last_fail_log_ms > 2000) {
                     s_last_fail_log_ms = now;
                     app_log("UAC", "Warning: usbd_edpt_xfer(0x%02X) rejected in xfer_cb (busy=%d)", ep_addr, usbd_edpt_busy(rhport, ep_addr) ? 1 : 0);
                 }
+            } else {
+                uac_trace('R', UAC_XFER_BYTES);
             }
 
             s_xfer_cb_count++;
@@ -401,6 +590,10 @@ uint32_t uac_microphone_get_tx_ok(void)   { return s_tx_ok; }
 uint32_t uac_microphone_get_tx_zero(void) { return s_tx_zero; }
 uint32_t uac_microphone_get_tx_err(void)  { return s_tx_err; }
 uint32_t uac_microphone_get_tx_fail(void) { return s_tx_fail; }
+uint32_t uac_microphone_get_gap_bin(int index) {
+    if (index < 0 || index > 3) return 0;
+    return s_gap_bins[index];
+}
 uint8_t  uac_microphone_get_alt(void)     { return s_uac_alt; }
 
 } // extern "C"

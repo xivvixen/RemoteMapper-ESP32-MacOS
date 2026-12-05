@@ -32,15 +32,14 @@ static void send_api_response(const ApiResponse& r) {
 
 static void handle_api_dispatch(const char* method) {
     String uri = s_server.uri();
+    // WebServer::uri() drops the query string, so rebuild it from the parsed
+    // arguments. Previously only mode/mac/port were forwarded, which silently
+    // broke /api/test/tone?on=1 and /api/test/mic?open=1.
     String query = "";
-    if (s_server.hasArg("mode")) {
-        query += (query.length() ? "&" : "") + String("mode=") + s_server.arg("mode");
-    }
-    if (s_server.hasArg("mac")) {
-        query += (query.length() ? "&" : "") + String("mac=") + s_server.arg("mac");
-    }
-    if (s_server.hasArg("port")) {
-        query += (query.length() ? "&" : "") + String("port=") + s_server.arg("port");
+    for (int i = 0; i < s_server.args(); i++) {
+        String name = s_server.argName(i);
+        if (name == "plain" || name == "body") continue;
+        query += (query.length() ? "&" : "") + name + "=" + s_server.arg(i);
     }
     if (query.length() > 0) {
         uri += "?" + query;
@@ -121,7 +120,11 @@ void web_server_init(void) {
         "/api/status", "/api/logs", "/api/wifi/scan", "/api/keymap",
         "/api/keymap/telemetry", "/api/ble/scan", "/api/ble/info",
         "/api/nvs", "/api/power", "/api/ha", "/api/led",
-        "/api/ota/status", "/api/config/export"
+        "/api/ota/status", "/api/config/export",
+        // Diagnostic endpoints implemented in api_router.cpp.  They must be
+        // whitelisted here: any unregistered path falls through to
+        // handle_captive_portal() and answers 302 to 192.168.4.1.
+        "/api/test/tone", "/api/test/mic"
     };
     for (const char* r : get_routes) {
         s_server.on(r, HTTP_GET, handle_api_get);
