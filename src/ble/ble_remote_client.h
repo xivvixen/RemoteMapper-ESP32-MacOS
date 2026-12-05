@@ -68,6 +68,18 @@ String ble_remote_get_connected_info(void);
  */
 int ble_remote_get_battery_pct(void);
 
+/**
+ * @brief Ask the remote to open (true) or close (false) its ATVV microphone stream.
+ *        Used by the host-side voice dispatch to keep the mic streaming after the
+ *        physical button has been released (handsfree / toggle dictation).
+ */
+void ble_remote_mic_control(bool open);
+
+/**
+ * @brief Whether the host currently wants the remote microphone stream kept open
+ */
+bool ble_remote_mic_is_open(void);
+
 #ifdef __cplusplus
 }
 #endif

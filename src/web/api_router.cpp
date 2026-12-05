@@ -3,6 +3,8 @@
 #include "wifi/wifi_manager.h"
 #include "version.h"
 #include "ble/ble_remote_client.h"
+#include "usb/uac_microphone.h"
+#include "usb/usb_composite.h"
 #include "audio/audio_pipeline.h"
 #include "keymap/key_state_machine.h"
 #include "keymap/key_config_storage.h"
@@ -66,6 +68,16 @@ ApiResponse api_dispatch(const String& method, const String& uri, const String& 
         doc["battery_pct"] = ble_remote_get_battery_pct();
         doc["frames_decoded"] = g_audio_pipeline.total_frames_decoded;
         doc["samples_pushed"] = g_audio_pipeline.total_samples_pushed;
+        doc["uac_streaming"] = uac_microphone_is_streaming() ? 1 : 0;
+        doc["uac_alt"] = uac_microphone_get_alt();
+        doc["uac_ep_in"] = (int)uac_microphone_get_ep_in();
+        doc["uac_tx_ok"] = uac_microphone_get_tx_ok();
+        doc["uac_tx_zero"] = uac_microphone_get_tx_zero();
+        doc["uac_tx_err"] = uac_microphone_get_tx_err();
+        doc["uac_tx_fail"] = uac_microphone_get_tx_fail();
+        doc["uac_test_tone"] = uac_microphone_test_tone_active() ? 1 : 0;
+        doc["voice_toggle_active"] = usb_hid_voice_toggle_active() ? 1 : 0;
+        doc["voice_mic_open"] = ble_remote_mic_is_open() ? 1 : 0;
         doc["free_heap"] = ESP.getFreeHeap();
         doc["free_psram"] = ESP.getFreePsram();
         doc["ap_ip"] = wifi_manager_get_ap_ip();
@@ -95,6 +107,32 @@ ApiResponse api_dispatch(const String& method, const String& uri, const String& 
     if (path == "/api/logs/clear" && is_post) {
         app_log_clear();
         return make_json(200, "{\"status\":\"cleared\"}");
+    }
+
+    // Diagnostics: inject a 1 kHz tone into the USB microphone so the host audio path
+    // can be verified without the BLE remote (GET /api/test/tone?on=1|0).
+    if (path == "/api/test/tone" && is_get) {
+        bool on = (query.indexOf("on=1") >= 0);
+        uac_microphone_set_test_tone(on);
+        JsonDocument doc;
+        doc["test_tone"] = on ? 1 : 0;
+        doc["uac_streaming"] = uac_microphone_is_streaming() ? 1 : 0;
+        String out;
+        serializeJson(doc, out);
+        return make_json(200, out);
+    }
+
+    // Diagnostics: open/close the remote ATVV microphone from the host side
+    // (GET /api/test/mic?open=1|0) to check whether host-driven streaming works.
+    if (path == "/api/test/mic" && is_get) {
+        bool open = (query.indexOf("open=0") < 0);
+        ble_remote_mic_control(open);
+        JsonDocument doc;
+        doc["voice_mic_open"] = open ? 1 : 0;
+        doc["ble_state"] = (int)ble_remote_get_state();
+        String out;
+        serializeJson(doc, out);
+        return make_json(200, out);
     }
 
     if (path == "/api/wifi/scan" && is_get) {

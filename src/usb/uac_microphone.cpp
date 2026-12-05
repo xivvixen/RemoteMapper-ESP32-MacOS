@@ -33,6 +33,23 @@ static volatile uint32_t s_xfer_cb_count = 0;
 static volatile bool     s_uac_ep_opened = false;
 static volatile bool     s_watchdog_rearm_pending = false;
 
+// TX diagnostics: these numbers tell us whether the isochronous endpoint is
+// really moving bytes, as opposed to merely being "armed".
+static volatile uint32_t s_tx_ok   = 0;   // completions that carried a payload
+static volatile uint32_t s_tx_zero = 0;   // completions with 0 bytes transferred
+static volatile uint32_t s_tx_err  = 0;   // completions with a non-success result
+static volatile uint32_t s_tx_fail = 0;   // usbd_edpt_xfer() rejects
+static volatile int      s_tx_last_result = -1;
+
+// Built-in 1 kHz test tone: verifies the whole UAC path (device -> host)
+// without touching the remote control at all. 16 samples per cycle @ 16 kHz.
+static volatile bool  s_test_tone = false;
+static uint8_t        s_tone_idx  = 0;
+static const int16_t  s_tone_lut[16] = {
+    0, 4592, 8485, 11087, 12000, 11087, 8485, 4592,
+    0, -4592, -8485, -11087, -12000, -11087, -8485, -4592
+};
+
 static void uac_rearm_iso_endpoint(uint8_t rhport, bool flip_frame_parity) {
     uint8_t ep_addr = (uint8_t)(s_uac_ep_in | 0x80);
     if (!s_uac_ep_opened) {
@@ -214,6 +231,16 @@ static bool uac_driver_control_xfer_cb(uint8_t rhport, uint8_t stage,
             
             if (alt == 1) {
                 uac_rearm_iso_endpoint(rhport, false);
+            } else if (s_uac_ep_opened) {
+                // A host (macOS AppleUSBAudio) probes alt=1 -> alt=0 in a tight loop.
+                // Leaving the DWC2 endpoint enabled across that transition was what
+                // made every later alt=1 attempt silent: the probe cycle ran 22 times,
+                // ~12 ms each, then the host gave up permanently. Closing the endpoint
+                // here guarantees the next alt=1 re-opens it in a clean state.
+                uint8_t ep_addr = (uint8_t)(s_uac_ep_in | 0x80);
+                usbd_edpt_close(rhport, ep_addr);
+                s_uac_ep_opened = false;
+                app_log("UAC", "Closed EP 0x%02X on alt=0 for a clean reopen", ep_addr);
             }
             return tud_control_status(rhport, req);
         } else if (req->bRequest == TUSB_REQ_GET_INTERFACE) {
@@ -254,12 +281,33 @@ static bool uac_driver_control_xfer_cb(uint8_t rhport, uint8_t stage,
 static bool uac_driver_xfer_cb(uint8_t rhport, uint8_t ep_addr,
                                  xfer_result_t result, uint32_t xferred_bytes) {
     if (ep_addr == (uint8_t)(s_uac_ep_in | 0x80)) {
+        s_tx_last_result = (int)result;
+        if (result != XFER_RESULT_SUCCESS) s_tx_err++;
+        if (xferred_bytes == 0) s_tx_zero++; else s_tx_ok++;
+
+        // Log the very first completions: "result=0 bytes=64" means the endpoint
+        // works and the host is draining it; "bytes=0" or a non-zero result means
+        // the host set alt=1 but never actually polls us.
+        static uint32_t s_tx_logged = 0;
+        if (s_tx_logged < 3) {
+            s_tx_logged++;
+            app_log("UAC", "TX #%lu: result=%d bytes=%lu streaming=%d",
+                    (unsigned long)s_tx_logged, (int)result, (unsigned long)xferred_bytes,
+                    s_uac_streaming ? 1 : 0);
+        }
+
         if (s_uac_streaming) {
             memset(s_tx_buf, 0, 64);
-            if (!s_mic_mute) {
+            if (s_test_tone) {
+                for (int i = 0; i < 32; i++) {
+                    s_tx_buf[i] = s_tone_lut[s_tone_idx & 0x0F];
+                    s_tone_idx++;
+                }
+            } else if (!s_mic_mute) {
                 audio_pipeline_read_for_usb(&g_audio_pipeline, s_tx_buf, 32);
             }
             if (!usbd_edpt_xfer(rhport, ep_addr, (uint8_t*)s_tx_buf, 64)) {
+                s_tx_fail++;
                 static uint32_t s_last_fail_log_ms = 0;
                 uint32_t now = millis();
                 if (now - s_last_fail_log_ms > 2000) {
@@ -267,12 +315,12 @@ static bool uac_driver_xfer_cb(uint8_t rhport, uint8_t ep_addr,
                     app_log("UAC", "Warning: usbd_edpt_xfer(0x%02X) rejected in xfer_cb (busy=%d)", ep_addr, usbd_edpt_busy(rhport, ep_addr) ? 1 : 0);
                 }
             }
-            
-            static uint32_t loop_counter = 0;
-            loop_counter++;
+
             s_xfer_cb_count++;
-            if (loop_counter % 1000 == 0) {
-                app_log("UAC", "USB TX alive: streaming true, ringbuf avail: %d, mute: %u", audio_ring_buffer_available_read(&g_audio_pipeline.ring_buf), s_mic_mute);
+            if (s_xfer_cb_count % 1000 == 0) {
+                app_log("UAC", "USB TX alive: ok=%lu zero=%lu err=%lu fail=%lu, ringbuf avail: %d, mute: %u",
+                        (unsigned long)s_tx_ok, (unsigned long)s_tx_zero, (unsigned long)s_tx_err,
+                        (unsigned long)s_tx_fail, audio_ring_buffer_available_read(&g_audio_pipeline.ring_buf), s_mic_mute);
             }
         }
         return true;
@@ -334,5 +382,24 @@ bool uac_microphone_is_streaming(void) {
 uint8_t uac_microphone_get_ep_in(void) {
     return s_uac_ep_in;
 }
+
+void uac_microphone_set_test_tone(bool on) {
+    s_test_tone = on;
+    s_tone_idx  = 0;
+    if (on && !s_uac_streaming) {
+        app_log("UAC", "Test tone ON, but the host has not opened the stream yet (alt=0)");
+    }
+    app_log("UAC", "Test tone %s (1 kHz @ 16 kHz mono)", on ? "ON" : "OFF");
+}
+
+bool uac_microphone_test_tone_active(void) {
+    return s_test_tone;
+}
+
+uint32_t uac_microphone_get_tx_ok(void)   { return s_tx_ok; }
+uint32_t uac_microphone_get_tx_zero(void) { return s_tx_zero; }
+uint32_t uac_microphone_get_tx_err(void)  { return s_tx_err; }
+uint32_t uac_microphone_get_tx_fail(void) { return s_tx_fail; }
+uint8_t  uac_microphone_get_alt(void)     { return s_uac_alt; }
 
 } // extern "C"

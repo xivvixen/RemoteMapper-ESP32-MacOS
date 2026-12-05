@@ -53,6 +53,41 @@ static uint32_t                        s_last_scan_ms = 0;
 static uint32_t                        s_last_keepalive_ms = 0;
 static size_t                          s_frame_size = AUDIO_DEFAULT_FRAME_BYTES;
 
+// Host-driven microphone session (toggle mode): when true the remote ATVV stream is
+// kept open after the user releases the button.
+static volatile bool s_host_mic_open       = false;
+static volatile int  s_pending_mic_req     = -1;    // -1 none, 0 close, 1 open
+static uint32_t      s_mic_reopen_count    = 0;
+static uint32_t      s_last_mic_reopen_ms  = 0;
+// The remote reports the voice button through two transports at the same time:
+// an ATVV control notification (key 0x04) and an HOGP keyboard report
+// (key 0x3E). Both keys resolve to a voice binding, so forwarding both events
+// makes a single physical press toggle the dictation session twice (start and
+// immediate stop, which is what Doubao saw as "no recording at all").
+// Keep the first event of a press/release pair and swallow the duplicate from
+// the other transport.
+static bool     s_voice_dedup_down    = false;
+static uint32_t s_voice_dedup_last_ms = 0;
+static uint32_t s_voice_dedup_swallow = 0;
+
+static bool voice_event_is_duplicate(bool pressed) {
+    uint32_t now = millis();
+    if (pressed) {
+        if (s_voice_dedup_down && (now - s_voice_dedup_last_ms) < 400) {
+            s_voice_dedup_swallow++;
+            return true;
+        }
+        s_voice_dedup_down    = true;
+        s_voice_dedup_last_ms = now;
+        return false;
+    }
+    // A release is a duplicate when the press it belongs to was already fed.
+    if (!s_voice_dedup_down) return true;
+    s_voice_dedup_down    = false;
+    s_voice_dedup_last_ms = now;
+    return false;
+}
+
 extern key_mapper_engine_t g_key_engine;
 
 // Forward Declarations
@@ -89,19 +124,37 @@ static void on_ctl_notify(NimBLERemoteCharacteristic* pChar, uint8_t* pData, siz
         s_last_audio_ms = millis();
         s_last_extend_ms = millis();
 
-        key_engine_feed_key(&g_key_engine, MI_KEY_VOICE, true, millis());
+        if (!voice_event_is_duplicate(true)) {
+            key_engine_feed_key(&g_key_engine, MI_KEY_VOICE, true, millis());
+        }
         app_log("ATVV", ">>> Voice button PRESSED (session %d)", s_session_id);
     }
     // AUDIO_STOP / MIC_CLOSED / release op (0x00 or 0x08):
     else if (op == 0x00 || op == 0x08) {
         if (s_ble_state == BLE_STATE_TALKING) {
             s_ble_state = BLE_STATE_CONNECTED;
-            key_engine_feed_key(&g_key_engine, MI_KEY_VOICE, false, millis());
+            if (!voice_event_is_duplicate(false)) {
+                key_engine_feed_key(&g_key_engine, MI_KEY_VOICE, false, millis());
+            }
             app_log("ATVV", "<<< Voice button RELEASED (op=0x%02X)", op);
         } else {
             app_log("ATVV", "Microphone inactive / standby (op=0x%02X)", op);
         }
-        // NOTE: Do NOT send cmd_open (MIC_OPEN) here. Keep microphone off so the remote can sleep.
+        // Toggle mode only: the remote closes its stream when the button is released,
+        // but the user only pressed it once, so re-request MIC_OPEN to keep audio
+        // flowing. Rate limited: if the remote refuses we stop after 5 tries instead
+        // of hammering the ATVV control characteristic.
+        if (s_host_mic_open && s_char_cmd != nullptr) {
+            uint32_t now = millis();
+            if (s_mic_reopen_count < 5 && (now - s_last_mic_reopen_ms) > 400) {
+                s_last_mic_reopen_ms = now;
+                s_mic_reopen_count++;
+                uint8_t cmd_open[] = { 0x0C, 0x00 };
+                s_char_cmd->writeValue(cmd_open, sizeof(cmd_open), false);
+                app_log("ATVV", "Host session active -> re-sent MIC_OPEN (%lu/5)",
+                        (unsigned long)s_mic_reopen_count);
+            }
+        }
     }
     // CAPS_RESP: op == 0x0B
     else if (op == 0x0B && length >= 7) {
@@ -220,13 +273,21 @@ static void on_hogp_report_notify(NimBLERemoteCharacteristic* pChar, uint8_t* pD
                 }
             } else {
                 if (s_char_cmd != nullptr) {
-                    uint8_t cmd_close[] = { 0x00 };
-                    s_char_cmd->writeValue(cmd_close, sizeof(cmd_close), false);
-                    app_log("ATVV", "Triggered MIC_CLOSE on Voice key release");
+                    // Do NOT send MIC_CLOSE here any more: the host dispatch owns the
+                    // microphone lifecycle. Hold-to-talk closes it on release, toggle
+                    // deliberately keeps it open until the second press.
+                    app_log("ATVV", "Voice key released by remote (mic lifecycle owned by host, host_open=%d)",
+                            s_host_mic_open ? 1 : 0);
                 }
             }
         }
-        key_engine_feed_key(&g_key_engine, raw_key, is_pressed, millis());
+        bool is_voice_key = (raw_key == MI_KEY_VOICE || raw_key == MI_KEY_VOICE_ALT);
+        if (!is_voice_key || !voice_event_is_duplicate(is_pressed)) {
+            key_engine_feed_key(&g_key_engine, raw_key, is_pressed, millis());
+        } else {
+            app_log("VOICE", "Duplicate voice report 0x%02X (%s) from the second transport, dropped",
+                    raw_key, is_pressed ? "DOWN" : "UP");
+        }
     }
 }
 
@@ -771,6 +832,27 @@ void ble_remote_task(void) {
     }
 
     // 3. Auto Re-scan: If not connected, not connecting, and scan is inactive, restart continuous scan
+    // 2b. Apply a microphone open/close requested by another task (web API, USB dispatch).
+    //     GATT writes must stay on the BLE task, never on the HTTP task.
+    if (s_pending_mic_req >= 0) {
+        int req = s_pending_mic_req;
+        s_pending_mic_req = -1;
+        if (s_char_cmd != nullptr && s_client && s_client->isConnected()) {
+            if (req == 1) {
+                uint8_t cmd_open[] = { 0x0C, 0x00 };
+                s_char_cmd->writeValue(cmd_open, sizeof(cmd_open), false);
+                app_log("ATVV", "Host wrote MIC_OPEN (keep remote stream open)");
+            } else {
+                uint8_t cmd_close[] = { 0x00 };
+                s_char_cmd->writeValue(cmd_close, sizeof(cmd_close), false);
+                s_mic_reopen_count = 0;
+                app_log("ATVV", "Host wrote MIC_CLOSE (remote stream stopped)");
+            }
+        } else {
+            app_log("ATVV", "MIC_%s request dropped (no ATVV link)", req == 1 ? "OPEN" : "CLOSE");
+        }
+    }
+
     if (s_ble_state < BLE_STATE_CONNECTING && !s_do_connect && !s_req_unpair && !s_req_reconnect) {
         if (!NimBLEDevice::getScan()->isScanning()) {
             start_scan();
@@ -923,6 +1005,17 @@ String ble_remote_get_connected_info(void) {
 
 int ble_remote_get_battery_pct(void) {
     return s_battery_pct;
+}
+
+void ble_remote_mic_control(bool open) {
+    s_host_mic_open = open;
+    if (!open) s_mic_reopen_count = 0;
+    s_pending_mic_req = open ? 1 : 0;
+    app_log("VOICE", "Host mic session -> %s", open ? "OPEN" : "CLOSE");
+}
+
+bool ble_remote_mic_is_open(void) {
+    return s_host_mic_open;
 }
 
 } // extern "C"

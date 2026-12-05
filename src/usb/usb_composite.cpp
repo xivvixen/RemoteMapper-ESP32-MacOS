@@ -3,6 +3,7 @@
 #include "audio/audio_pipeline.h"
 #include "log/app_log.h"
 #include "led_indicator.h"
+#include "ble/ble_remote_client.h"
 #include <Arduino.h>
 #include "USB.h"
 #include "USBCDC.h"
@@ -34,6 +35,7 @@ static uint16_t              s_last_soffn           = 0;
 static uint32_t              s_last_soffn_change_ms = 0;
 static uint32_t              s_boot_grace_until_ms  = 0;
 static uint32_t              s_voice_press_ms       = 0;
+static bool                  s_voice_toggle_active  = false;
 
 static void clear_non_uac_in_stalls(void) {
     uint8_t uac_ep = uac_microphone_get_ep_in();
@@ -279,6 +281,7 @@ void usb_hid_dispatch_action(const key_action_t *action) {
         case ACTION_VOICE_HOLD:
             // Hold Voice Hotkey and start audio session
             audio_pipeline_start_session(&g_audio_pipeline, 0);
+            ble_remote_mic_control(true);
             if (action->modifier != 0 || action->key_code != 0) {
                 usb_hid_keyboard_press(action->modifier, action->key_code);
             }
@@ -292,33 +295,42 @@ void usb_hid_dispatch_action(const key_action_t *action) {
                     (unsigned long)g_audio_pipeline.underrun_count,
                     uac_microphone_is_streaming() ? 1 : 0);
             audio_pipeline_stop_session(&g_audio_pipeline);
+            ble_remote_mic_control(false);
             break;
         case ACTION_VOICE_TOGGLE:
-            // Start audio session and tap hotkey to trigger start (TypeLess / Bageshuo)
-            audio_pipeline_start_session(&g_audio_pipeline, 0);
-            s_voice_press_ms = millis();
+            // Toggle ON : start the session, tap the hotkey once, keep the remote mic open.
+            // Toggle OFF: tap the hotkey again, stop the session, close the remote mic.
+            // The release action must stay a no-op, otherwise handsfree dictation opens
+            // and closes the microphone within the same 100 ms button press.
             if (action->modifier != 0 || action->key_code != 0) {
                 usb_hid_keyboard_tap(action->modifier, action->key_code);
             }
-            break;
-        case ACTION_VOICE_TOGGLE_RELEASE: {
-            // Guard against too-fast release (<120ms) so target app receives discrete start & stop taps
-            uint32_t elapsed = millis() - s_voice_press_ms;
-            if (elapsed < 120) {
-                delay(120 - elapsed);
+            if (!s_voice_toggle_active) {
+                s_voice_toggle_active = true;
+                s_voice_press_ms = millis();
+                audio_pipeline_start_session(&g_audio_pipeline, 0);
+                ble_remote_mic_control(true);
+                led_indicator_set(LED_STATE_MIC_STREAMING);
+                app_log("AUDIO", "Voice toggle ON: session started, hotkey tapped, remote mic open");
+            } else {
+                s_voice_toggle_active = false;
+                app_log("AUDIO", "Session ended (held %lu ms): frames=%lu, samples=%lu, underruns=%lu, uac_stream=%d, tx_ok=%lu",
+                        (unsigned long)(millis() - s_voice_press_ms),
+                        (unsigned long)g_audio_pipeline.total_frames_decoded,
+                        (unsigned long)g_audio_pipeline.total_samples_pushed,
+                        (unsigned long)g_audio_pipeline.underrun_count,
+                        uac_microphone_is_streaming() ? 1 : 0,
+                        (unsigned long)uac_microphone_get_tx_ok());
+                ble_remote_mic_control(false);
+                audio_pipeline_stop_session(&g_audio_pipeline);
+                led_indicator_set(LED_STATE_CONNECTED);
+                app_log("AUDIO", "Voice toggle OFF: session stopped, remote mic closed");
             }
-            // Tap hotkey again to trigger stop & transcribe, then end audio session
-            if (action->modifier != 0 || action->key_code != 0) {
-                usb_hid_keyboard_tap(action->modifier, action->key_code);
-            }
-            app_log("AUDIO", "Session ended: frames=%lu, samples=%lu, underruns=%lu, uac_stream=%d",
-                    (unsigned long)g_audio_pipeline.total_frames_decoded,
-                    (unsigned long)g_audio_pipeline.total_samples_pushed,
-                    (unsigned long)g_audio_pipeline.underrun_count,
-                    uac_microphone_is_streaming() ? 1 : 0);
-            audio_pipeline_stop_session(&g_audio_pipeline);
             break;
-        }
+        case ACTION_VOICE_TOGGLE_RELEASE:
+            app_log("AUDIO", "Voice toggle release ignored (toggle session active=%d)",
+                    s_voice_toggle_active ? 1 : 0);
+            break;
         default:
             break;
     }
@@ -326,6 +338,10 @@ void usb_hid_dispatch_action(const key_action_t *action) {
 
 void usb_audio_task(void) {
     uac_microphone_task();
+}
+
+bool usb_hid_voice_toggle_active(void) {
+    return s_voice_toggle_active;
 }
 
 } // extern "C"

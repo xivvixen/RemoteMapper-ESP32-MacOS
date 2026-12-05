@@ -60,6 +60,11 @@ void usb_hid_dispatch_action(const key_action_t *action);
  */
 void usb_audio_task(void);
 
+/**
+ * @brief Whether a handsfree/toggle voice session is currently open
+ */
+bool usb_hid_voice_toggle_active(void);
+
 #ifdef __cplusplus
 }
 #endif
